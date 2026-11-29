@@ -1977,7 +1977,11 @@ engagement adapter, §12):
   title (local first, else `videos.list`) and the viewer's comment. No
   transcript, nothing outside the API. The result is GENERATED and
   unapproved. The no-promotion check runs on it and its findings are stored
-  in `comment_meta.promotion`.
+  in `comment_meta.promotion`. Two advisory review flags are computed when a
+  draft or redraft is written and stored in `comment_meta.flags` (D-036):
+  `unfilled slot` (the text holds `[` or `]`) and `same opening as <key>` (first
+  two words, lowercased, punctuation stripped, match another GENERATED draft).
+  They show on the Review card, count on the run line, and never block approval.
 - Review: the panel's YouTube tab (`?platform=youtube` on the comment, approve,
   approve_all, save and reject routes; no parameter is LinkedIn, unchanged).
   Approve on YouTube runs the no-promotion validator on the exact text and
@@ -2037,6 +2041,11 @@ Pacific date. Each pacing refusal carries the time the next comment is allowed.
 `api_usage.jsonl` before it is made (`_Google.spend`); a call that would go
 over the daily limit is not made. One comment costs 53 units with a one-page
 dedupe (1 identity + 1 dedupe + 50 insert + 1 verify), at most 55.
+
+*Verification anchor (11, R3): 2026-11-29, branch `r3-register-slots-flags`;
+`tests/test_youtube_review_flags.py` fires and withholds each review flag,
+reads them back through the Review API view, and approves a flagged draft.
+With the flags disabled 5 of its 9 tests went red.*
 
 *Verification anchor (11, Y2-T): 2026-11-27, branch `y2t-teratoma-comments`;
 `tests/test_youtube_register_teratomahouse.py` compares every length and
