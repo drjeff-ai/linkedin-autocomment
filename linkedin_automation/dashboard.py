@@ -858,6 +858,7 @@ def _youtube_comment_view(rec):
                 video_title=yd.get("title") or "", channel_title=yd.get("channel_title"),
                 commenter=yd.get("commenter"), chars=len(rec.get("comment") or ""),
                 promotion=meta.get("promotion") or [],
+                flags=meta.get("flags") or [],
                 outcome=yd.get("outcome"))
     return view
 

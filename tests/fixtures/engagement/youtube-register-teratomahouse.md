@@ -35,13 +35,13 @@ Source of the Teratoma House YouTube register (D-033). The format matches `youtu
   - A fragment is fine when it lands
 - tone_balance: "TONE BALANCE:\n- 45% a reaction to one specific moment, detail or rule\n- 30% a theory or a question about what was really going on\n- 25% a small relatable moment (the thing you'd now check at night)"
 - opening_styles:
-  - Start with the detail itself, no lead-in: "second voicemail. nope."
-  - A theory: "pretty sure the neighbor was never the neighbor"
-  - A straight question: "wait, why does the alert repeat at the end"
-  - What you'll do now: "not answering unknown numbers for a week"
-  - Talk to the other viewers: "anyone else catch the clock changing"
-  - A blunt verdict: "rule 7 is the one that would get me"
-- overuse_guidance: "Avoid overusing:\n- Opening with how scared you were\n- Ending every comment with a question\n- Restating the video's title\n- The words creepy, chills and goosebumps\n- The phrases hit hard, hit me, gave me pause, made me reflect, makes you wonder, really got me\n- Starting with the word the\n- Reflecting on life, society or the internet. React to the story, not to what it means"
+  - Start with the detail itself, no lead-in: "[a detail from this video]. nope."
+  - A theory: "pretty sure [a character from this video] was never [what they claimed to be]"
+  - A straight question: "wait, why does [a detail from this video] happen twice"
+  - What you'll do now: "never [an everyday thing from this video] again"
+  - Talk to the other viewers: "anyone else catch [a detail from this video]"
+  - A blunt verdict: "[a detail from this video] is the one that would get me"
+- overuse_guidance: "Avoid overusing:\n- Opening with how scared you were\n- Ending every comment with a question\n- Restating the video's title\n- The words creepy, chills and goosebumps\n- The phrases hit hard, hit me, gave me pause, made me reflect, makes you wonder, really got me\n- Starting with the word the, or the word that\n- Reflecting on life, society or the internet. React to the story, not to what it means"
 - craft_rules:
   1. React to ONE specific thing from the video's title, description or chapters, never to the video in general
   2. Keep {cap}
@@ -53,8 +53,10 @@ Source of the Teratoma House YouTube register (D-033). The format matches `youtu
   8. No summarising the story back to the creator, and no spoiling the ending for people reading the comments first
   9. Every detail must come from this video's title, description, chapters or comments. Never borrow a detail from the examples in these instructions
   10. Vary the opening style, and do not reuse a sentence shape from the examples
-- good_question_endings: "\"did anyone else catch the time stamp\"\n\"is this the same house as the last one\"\n\"why does the alert repeat at the end\"\n\"so who sent the second message\""
-- short_examples: "\"second voicemail. absolutely not\"\n\"pretty sure the neighbor was never the neighbor\"\n\"rule 7 contradicting rule 2 is so mean, i love it\"\n\"not checking my delivery photos ever again\"\n\"anyone else catch the clock changing\"\n\"wait, so the mom knew the whole time?\""
+  11. The words in square brackets in these instructions are slots. Fill them only with something named in this video's title, description, chapters or comments. If nothing fits a slot, use a different style
+  12. If the title and description name no story detail (only links, sponsors, credits or a playlist), react to the title alone, in under 70 characters
+- good_question_endings: "\"did anyone else catch [a detail from this video]\"\n\"is this connected to [an earlier story the description names]\"\n\"so who [did the thing the title hints at]\""
+- short_examples: "\"[a detail from this video]. absolutely not\"\n\"[a rule or line from this video] is so mean, i love it\"\n\"anyone else catch [a detail from this video]\"\n\"wait, so [a character from this video] knew the whole time?\""
 - extra_rules: "\n\nTHIS IS A YOUTUBE COMMENT UNDER SOMEONE ELSE'S HORROR VIDEO:\n- You are a viewer, not a creator. Nothing in the comment may promote anything.\n- No greeting, no sign-off, no 'great video' opener.\n- Never claim you watched a part the input does not describe. If only the title and description are known, react to those.\n- Never claim a real paranormal experience, and never treat a fictional story as real news.\n- No gore, no slurs, nothing about real tragedies or real people being harmed.\n- One thought. Stop when it lands.\n- At most one emoji, and only if it fits."
 
 ## own-video replies (replies to comments on our own Shorts)

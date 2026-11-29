@@ -2786,11 +2786,14 @@ function renderYoutubeCard(c, i) {
   const promo = (c.promotion && c.promotion.length)
     ? `<div class="comment-style" style="color:var(--danger, #c0392b)">No-promotion check: ${esc([].concat(c.promotion).join(', '))}. Edit before approving.</div>`
     : '';
+  const flags = (c.flags && c.flags.length)
+    ? `<div class="comment-style" style="color:var(--danger, #c0392b)">Review flags: ${esc([].concat(c.flags).join('; '))}. You can still approve.</div>`
+    : '';
   return `
       <div class="card comment-card" id="comment-${i}">
         <div class="for-post">${head}${c.url ? ` <a href="${esc(c.url)}" target="_blank">↗</a>` : ''}</div>
         <textarea class="comment-edit" id="cedit-${i}" rows="3">${esc(c.comment || '')}</textarea>
-        ${promo}
+        ${promo}${flags}
         <div style="display:flex;justify-content:space-between;align-items:center;margin-top:0.5rem">
           <span class="comment-style">YouTube ${isReply ? 'reply' : 'comment'} · ${c.chars || 0} chars</span>
           <span class="btn-group">

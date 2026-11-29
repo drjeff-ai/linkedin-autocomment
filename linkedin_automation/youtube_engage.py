@@ -431,6 +431,37 @@ def draw_gap(rng):
     return timedelta(minutes=rng.uniform(*GAP_MINUTES))
 
 
+# ── review flags (D-036): shown on the Review card, never block anything ────
+
+FLAG_UNFILLED_SLOT = "unfilled slot"
+FLAG_SAME_OPENING = "same opening as %s"
+
+
+def opening_key(text):
+    """The first two words, lowercased with punctuation stripped, or None when
+    the text has fewer than two words."""
+    words = [w for w in (re.sub(r"[^\w]", "", t) for t in str(text or "").lower().split()) if w]
+    return " ".join(words[:2]) if len(words) >= 2 else None
+
+
+def review_flags(text, key, store):
+    """Reasons a human should look at this draft twice, as a list of strings.
+
+    ``unfilled slot``: the text still holds ``[`` or ``]`` (a register slot the
+    model left as written). ``same opening as <key>``: its first two words
+    match another GENERATED draft in this store. Flags are advisory: they
+    never change the text and never block approval or posting."""
+    flags = []
+    if "[" in str(text or "") or "]" in str(text or ""):
+        flags.append(FLAG_UNFILLED_SLOT)
+    mine = opening_key(text)
+    if mine:
+        for other in store.by_status(post_store.GENERATED):
+            if other.get("key") != key and opening_key(other.get("comment")) == mine:
+                flags.append(FLAG_SAME_OPENING % other["key"])
+    return flags
+
+
 # ── the no-promotion validator (DEC-061(3)) ─────────────────────────────────
 
 LINK_RE = re.compile(
@@ -1002,7 +1033,7 @@ def draft(profile, limit=5, dry_run=False, now=None, api=None, make_generator=No
         g = _Google(ctx, api, now)
         titles = _local_titles(profile)
         gens = {}
-        drafted, failed, flagged = [], [], []
+        drafted, failed, flagged, review_flagged = [], [], [], []
         for rec in todo:
             yd = rec.get("youtube") or {}
             kind = yd.get("kind")
@@ -1048,21 +1079,27 @@ def draft(profile, limit=5, dry_run=False, now=None, api=None, make_generator=No
             meta = {"style": result.get("style"), "approach": result.get("approach"),
                     "word_count": result.get("word_count"),
                     "chars": len(text), "issues": result.get("issues") or [],
-                    "promotion": reasons, "kind": kind}
+                    "promotion": reasons, "kind": kind,
+                    "flags": review_flags(text, rec["key"], store)}
             store.mark_generated(rec["key"], text, meta)
             if redraft is not None:
                 ctx.emit("  REDRAFT replaced: %s  old text: %r" % (rec["key"], old_text.get(rec["key"])))
             drafted.append(rec["key"])
             if reasons:
                 flagged.append(rec["key"])
-            ctx.emit("  DRAFTED: %s  (%s)%s" % (
+            if meta["flags"]:
+                review_flagged.append(rec["key"])
+            ctx.emit("  DRAFTED: %s  (%s)%s%s" % (
                 rec["key"], kind, "  promotion: %s; edit before approving"
-                % ", ".join(reasons) if reasons else ""))
+                % ", ".join(reasons) if reasons else "",
+                "  review flags: %s" % ", ".join(meta["flags"]) if meta["flags"] else ""))
         store.save()
-        ctx.summary.update(drafted=drafted, failed=failed, flagged=flagged)
+        ctx.summary.update(drafted=drafted, failed=failed, flagged=flagged,
+                           review_flagged=review_flagged)
         ctx.emit("%s: drafted %d (GENERATED, waiting for approval in Review, YouTube "
-                 "tab), %d flagged by the no-promotion check, %d not drafted"
-                 % (ctx.tag, len(drafted), len(flagged), len(failed)))
+                 "tab), %d flagged by the no-promotion check, %d with review flags "
+                 "(slot or repeated opening), %d not drafted"
+                 % (ctx.tag, len(drafted), len(flagged), len(review_flagged), len(failed)))
         return EXIT_OK, ctx.summary
 
     return _run(profile, "redraft" if redraft is not None else "draft", dry_run, out, body)
