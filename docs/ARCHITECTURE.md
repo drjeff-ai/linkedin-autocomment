@@ -183,6 +183,7 @@ that is the bug returning.
 | Other lifecycle chips | `GET /api/posts/<p>/lifecycle?status=X` | store `by_status(X)` | none |
 | Review Posts (step 02) | `GET /api/posts/<p>` | store `by_status(NEW)` | none; scrape files read **only** to enrich display metadata (likes/quality) |
 | Review Comments (step 04) | `GET /api/comments/<p>` | store `review_queue()` | `reviewed_at is None`, unless `?include_reviewed=1` |
+| Review tab counts | `GET /api/comments/<p>` and `?platform=youtube` | `total` of each | waiting drafts; drawn as `LinkedIn (N)` / `YouTube (N)`. The page draws and mutates only for the profile+platform the list was loaded for (`commentsLoadedFor`); approve/save/reject bodies carry `profile`, and the server returns 409 `profile_mismatch` if it differs from the URL (D-034) |
 | Post preview (step 05) | `GET /api/comments/<p>?include_reviewed=1` | store `by_status(GENERATED)` | none |
 | Generate input | `POST /api/comments/<p>/generate` | store `by_status(NEW)` | URL-bearing only |
 | Post input (manual) | `POST /api/post/<p>` | store `by_status(GENERATED)` | reviewed drafts sorted first |

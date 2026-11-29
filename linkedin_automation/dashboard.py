@@ -782,6 +782,9 @@ def posts_lifecycle(profile_name):
 def reject_post(profile_name):
     """Move a post → TRASH (manual). Body: ``{"key"|"url": ...}``."""
     body = request.json or {}
+    mismatch = _profile_mismatch(body, profile_name)
+    if mismatch:
+        return mismatch
     ident = body.get("key") or body.get("url")
     if not ident:
         return jsonify({"error": "key or url is required"}), 400
@@ -818,6 +821,22 @@ def restore_post(profile_name):
 #: The engagement stores the Review routes serve. ``?platform=`` picks one; no
 #: parameter is LinkedIn, exactly as before Y1.
 _COMMENT_PLATFORMS = (post_store.LINKEDIN, youtube_engage.PLATFORM)
+
+
+def _profile_mismatch(body, profile_name):
+    """A 409 when the body names a different profile than the URL, else None.
+
+    The Review page sends the profile its shown drafts were loaded for. If that
+    is not the profile in the URL, the request is refused rather than acting on
+    a store the person was not looking at (D-034). A body without the field is
+    accepted: older callers never sent it.
+    """
+    named = body.get("profile") if isinstance(body, dict) else None
+    if named is not None and named != profile_name:
+        return jsonify({"error": "not applied: these drafts were loaded for %r, "
+                                 "not %r" % (named, profile_name),
+                        "reason": "profile_mismatch"}), 409
+    return None
 
 
 def _comment_platform():
@@ -1060,6 +1079,9 @@ def save_comments(profile_name):
     a ``Total: 0`` TXT that then became the poster's default input.
     """
     body = request.json or {}
+    mismatch = _profile_mismatch(body, profile_name)
+    if mismatch:
+        return mismatch
     comments = body.get('comments', [])
     platform, bad = _comment_platform()
     if bad:
@@ -1142,6 +1164,9 @@ def approve_comment(profile_name):
     ``approved_hash``. Only a GENERATED record can be approved.
     """
     body = request.json or {}
+    mismatch = _profile_mismatch(body, profile_name)
+    if mismatch:
+        return mismatch
     key = body.get("key")
     if not isinstance(key, str) or not key:
         return jsonify({"error": "key is required"}), 400
@@ -1183,6 +1208,9 @@ def approve_all_comments(profile_name):
     number of items: the UI states the count and asks before sending.
     """
     body = request.json or {}
+    mismatch = _profile_mismatch(body, profile_name)
+    if mismatch:
+        return mismatch
     items = body.get("items")
     if not isinstance(items, list) or not items:
         return jsonify({"error": "items must be a non-empty list"}), 400

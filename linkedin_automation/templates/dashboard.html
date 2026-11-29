@@ -2069,6 +2069,56 @@ let commentsData = { comments: [], file: null };
 // and sends no ?platform=, so its requests are exactly what they were.
 const REVIEW_DEFAULT_PLATFORM = 'linkedin';
 let reviewPlatform = REVIEW_DEFAULT_PLATFORM;
+// What the drafts in commentsData were LOADED for. Rendering and every
+// approve/save/reject request use this, never just currentProfile: a list that
+// belongs to another profile or platform must not be drawn or acted on (D-034).
+let commentsLoadedFor = null;
+let reviewLoadSeq = 0;          // later load wins; an older response is dropped
+let reviewTabCounts = { linkedin: null, youtube: null };
+let reviewCountsSeq = 0;
+function reviewShownIsCurrent() {
+  return !!commentsLoadedFor && commentsLoadedFor.profile === currentProfile
+      && commentsLoadedFor.platform === reviewPlatform;
+}
+// The target for a mutation: the profile+platform the shown drafts belong to.
+// If the screen is out of step with the selection, refuse and reload.
+function reviewTarget() {
+  if (!currentProfile) return null;
+  if (!reviewShownIsCurrent()) {
+    alert('The drafts on screen were loaded for a different profile or tab. Reloading them now - nothing was changed.');
+    loadExistingComments().then(renderComments);
+    return null;
+  }
+  return commentsLoadedFor;
+}
+function reviewTargetQS(t, sep) {
+  return t.platform === REVIEW_DEFAULT_PLATFORM ? '' : `${sep}platform=${t.platform}`;
+}
+function updateReviewTabButtons() {
+  const label = { linkedin: 'LinkedIn', youtube: 'YouTube' };
+  for (const p of ['linkedin', 'youtube']) {
+    const b = document.getElementById(`reviewTab-${p}`);
+    const n = reviewTabCounts[p];
+    if (b) b.textContent = n == null ? label[p] : `${label[p]} (${n})`;
+  }
+}
+// Waiting-for-approval count per platform for the selected profile: the
+// existing list endpoint's `total`, read once per platform.
+async function loadReviewTabCounts() {
+  if (!currentProfile) return;
+  const profile = currentProfile, seq = ++reviewCountsSeq;
+  const next = { linkedin: null, youtube: null };
+  await Promise.all(['linkedin', 'youtube'].map(async p => {
+    try {
+      const res = await fetch(`/api/comments/${profile}${p === REVIEW_DEFAULT_PLATFORM ? '' : '?platform=' + p}`);
+      const data = await res.json();
+      if (res.ok && typeof data.total === 'number') next[p] = data.total;
+    } catch (e) { /* unknown stays null: the button shows no number */ }
+  }));
+  if (seq !== reviewCountsSeq || profile !== currentProfile) return;
+  reviewTabCounts = next;
+  updateReviewTabButtons();
+}
 function reviewQS(sep) {
   return reviewPlatform === REVIEW_DEFAULT_PLATFORM ? '' : `${sep}platform=${reviewPlatform}`;
 }
@@ -2113,6 +2163,10 @@ function switchProfile() {
   
   postsData = { posts: [], file: null };
   commentsData = { comments: [], file: null };
+  commentsLoadedFor = null;
+  reviewTabCounts = { linkedin: null, youtube: null };
+  updateReviewTabButtons();
+  renderComments();
   postQueue = [];
 
   // A selection is keys into THIS profile's scheduled_posts_state.json - keys
@@ -2127,7 +2181,7 @@ function switchProfile() {
   if (schpSettingsOpen) schpLoadSettings();
 
   loadExistingPosts();
-  loadExistingComments();
+  loadExistingComments().then(renderComments);
   if (reviewPlatform === 'youtube') loadYoutubeEngage();
   loadLifecycle();
   loadAutomations();
@@ -2211,13 +2265,19 @@ async function loadExistingPosts() {
 // Read the store's GENERATED bin (drafts awaiting review).
 async function loadExistingComments() {
   if (!currentProfile) return;
+  const profile = currentProfile, platform = reviewPlatform, seq = ++reviewLoadSeq;
   try {
-    const res = await fetch(`/api/comments/${currentProfile}${reviewQS('?')}`);
+    const res = await fetch(`/api/comments/${profile}${reviewQS('?')}`);
     const data = await res.json();
+    // Resolved for a profile/tab no longer selected, or overtaken by a later
+    // load: drop it. Applying it would draw another profile's drafts.
+    if (seq !== reviewLoadSeq || profile !== currentProfile || platform !== reviewPlatform) return;
     commentsData = data;
+    commentsLoadedFor = { profile, platform };
     // The lifecycle chips are LinkedIn's bins; a YouTube read must not move them.
     if (data.counts && reviewPlatform === REVIEW_DEFAULT_PLATFORM) { lifecycleCounts = data.counts; updateLifecycleChips(); }
     updateCounts();
+    loadReviewTabCounts();
   } catch(e) { /* leave the previous render state alone on a transport error */ }
 }
 
@@ -2660,6 +2720,8 @@ async function startGenerate() {
 
 function renderComments() {
   const container = document.getElementById('commentsList');
+  // Never draw drafts that were loaded for another profile or tab.
+  if (!reviewShownIsCurrent()) commentsData = { comments: [], file: null };
   const comments = commentsData.comments || [];
   // Always say what was filtered out. A queue shorter than the GENERATED bin is
   // now explained by a number instead of looking like the drafts vanished.
@@ -2747,6 +2809,8 @@ async function setReviewPlatform(platform) {
   }
   document.getElementById('youtubeEngage').style.display = platform === 'youtube' ? '' : 'none';
   commentsData = { comments: [], file: null };
+  commentsLoadedFor = null;
+  renderComments();
   await loadExistingComments();
   renderComments();
   if (platform === 'youtube') loadYoutubeEngage();
@@ -2862,11 +2926,13 @@ async function postYoutubeOne() {
 // store — still postable, and still counted in every bin/queue that reads
 // the store. Dispatch 23.1.
 async function removeComment(key, index) {
-  if (!currentProfile || !key) return;
+  if (!key) return;
+  const t = reviewTarget();
+  if (!t) return;
   try {
-    await fetch(`/api/posts/${currentProfile}/reject${reviewQS('?')}`, {
+    await fetch(`/api/posts/${t.profile}/reject${reviewTargetQS(t, '?')}`, {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ key })
+      body: JSON.stringify({ key, profile: t.profile })
     });
   } catch (e) { /* ignore */ }
   // Optimistic removal, then re-read the store so list and chips can't diverge.
@@ -2887,11 +2953,13 @@ function _editedText(i, c) {
 }
 
 async function approveComment(key, index) {
-  if (!currentProfile || !key) return;
+  if (!key) return;
+  const t = reviewTarget();
+  if (!t) return;
   const c = (commentsData.comments || [])[index] || {};
-  const res = await fetch(`/api/comments/${currentProfile}/approve${reviewQS('?')}`, {
+  const res = await fetch(`/api/comments/${t.profile}/approve${reviewTargetQS(t, '?')}`, {
     method: 'POST', headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ key, comment: _editedText(index, c) })
+    body: JSON.stringify({ key, comment: _editedText(index, c), profile: t.profile })
   });
   if (!res.ok) {
     const err = await res.json().catch(() => ({}));
@@ -2903,15 +2971,16 @@ async function approveComment(key, index) {
 }
 
 async function approveAllShown() {
-  if (!currentProfile) return;
+  const t = reviewTarget();
+  if (!t) return;
   const shown = commentsData.comments || [];
   if (!shown.length) return alert('Nothing to approve.');
   const n = shown.length;
   if (!confirm(`Approve all ${n} comment(s) shown, exactly as written? Each one can then be posted.`)) return;
   const items = shown.map((c, i) => ({ key: c.key || c.url || c.post_url || '', comment: _editedText(i, c) }));
-  const res = await fetch(`/api/comments/${currentProfile}/approve_all${reviewQS('?')}`, {
+  const res = await fetch(`/api/comments/${t.profile}/approve_all${reviewTargetQS(t, '?')}`, {
     method: 'POST', headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ items, count: n, confirm: true })
+    body: JSON.stringify({ items, count: n, confirm: true, profile: t.profile })
   });
   const data = await res.json().catch(() => ({}));
   if (!res.ok) alert(data.error || 'Could not approve.');
@@ -2922,7 +2991,8 @@ async function approveAllShown() {
 }
 
 async function saveComments() {
-  if (!currentProfile) return;
+  const t = reviewTarget();
+  if (!t) return;
 
   // Collect edited text from the textareas. `key` rides along so the server can
   // write each edit back onto the right store record — an edit that only reached
@@ -2941,10 +3011,10 @@ async function saveComments() {
     return;
   }
 
-  const res = await fetch(`/api/comments/${currentProfile}/save${reviewQS('?')}`, {
+  const res = await fetch(`/api/comments/${t.profile}/save${reviewTargetQS(t, '?')}`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ comments })
+    body: JSON.stringify({ comments, profile: t.profile })
   });
 
   if (!res.ok) {
