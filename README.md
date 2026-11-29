@@ -350,7 +350,7 @@ for the counts.** Files on disk are derived output, never state.
   [--add <channel id> [--title T] | --remove <channel id>]` shows or edits the
   watch list; the dashboard's Review panel, YouTube tab, does the same.
 - `youtube-find` lands recent videos and unanswered viewer comments as NEW;
-  `youtube-draft [--limit N]` drafts them for review. Approve each in the
+  `youtube-draft [--limit N]` drafts them for review (`--redraft KEY [KEY...]` rewrites waiting, unapproved drafts in the current register). Approve each in the
   Review panel's YouTube tab.
 - `youtube-engage --profile <p> [--dry-run]`, or the tab's Post button, posts at
   most one approved comment, within the pacing rules (a 3-5-10-20 a day ramp,

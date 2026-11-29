@@ -1970,7 +1970,7 @@ engagement adapter, §12):
   (`commentThreads.list allThreadsRelatedToChannelId`, 1 unit) that are not
   ours, have no reply from us and are under 7 days old. Both land NEW. A key
   already in the store, in any state, or in the ledger, is never re-added.
-- `youtube-draft --limit N` (`draft`): the shared generator with the YouTube
+- `youtube-draft --limit N` (`draft`; `--redraft KEY...` rewrites unapproved GENERATED drafts through the same path, refusing unknown, non-GENERATED or approved keys, logging the old text): the shared generator with the YouTube
   policy (the reply variant for replies). A video's input is its title,
   description, the description's chapter lines and up to 20 top comments
   (`commentThreads.list order=relevance`, 1 unit); a reply's is our video's
