@@ -61,6 +61,8 @@ here ever approves a draft:
     youtube-find      --profile P [--dry-run]   recent watch-list videos and
                       viewers' comments on our videos, as NEW
     youtube-draft     --profile P [--limit N] [--dry-run]   NEW -> GENERATED
+    youtube-draft     --profile P --redraft KEY [KEY...] [--dry-run]
+                      rewrite waiting, unapproved drafts in the current register
     youtube-engage    --profile P [--dry-run] [--scheduled]   post one approved
                       comment if pacing allows, else say when the next is allowed
     youtube-morning   --profile P [--dry-run] [--scheduled]   find, then draft up
@@ -175,7 +177,7 @@ def _youtube_engage_command(ap, args, name, out=print):
         if args.limit < 0:
             ap.error("--limit must be >= 0")
         return ye.draft(args.profile, limit=args.limit, dry_run=args.dry_run,
-                        out=out)[0]
+                        out=out, redraft=args.redraft)[0]
     if name == "engage":
         return ye.engage(args.profile, dry_run=args.dry_run,
                          scheduled=args.scheduled, out=out)[0]
@@ -282,6 +284,9 @@ def main():
                     help="youtube-watch --add: the channel's title, shown in lists")
     ap.add_argument("--limit", type=int, default=5,
                     help="youtube-draft: draft at most N (default 5)")
+    ap.add_argument("--redraft", nargs="+", default=None, metavar="KEY",
+                    help="youtube-draft: rewrite these GENERATED, unapproved "
+                         "drafts in the profile's current register")
     ap.add_argument("--scheduled", action="store_true",
                     help="youtube-engage / youtube-morning: a run from a "
                          "Windows task; refuses unless engagement.auto_run is "

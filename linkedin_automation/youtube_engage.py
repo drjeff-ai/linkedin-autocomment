@@ -935,19 +935,55 @@ def _pick_new(new, limit, limits):
     return todo
 
 
+def redraft_refusal(rec, key):
+    """Why ``key`` may not be redrafted, or None. Only an unapproved GENERATED
+    draft is rewritten: an approved one is what the operator signed off."""
+    if rec is None:
+        return "%s: no such record" % key
+    if rec.get("status") != post_store.GENERATED:
+        return "%s: status is %s, not GENERATED" % (key, rec.get("status"))
+    if post_store.is_approved(rec):
+        return "%s: approved (leave it alone)" % key
+    return None
+
+
 def draft(profile, limit=5, dry_run=False, now=None, api=None, make_generator=None,
-          out=print, limits=None):
+          out=print, limits=None, redraft=None):
     """Draft NEW records into GENERATED, at most ``limit`` (or per kind, with
     ``limits``, as the morning run does). A draft that fails the no-promotion
     validator is still stored, with the reason, and cannot be approved until
-    it is edited."""
+    it is edited.
+
+    ``redraft`` (a list of keys) instead rewrites those GENERATED, unapproved
+    drafts in the profile's current register, through the same input, checks
+    and ``mark_generated`` (which empties the approval fields, DEC-062). The
+    store keeps no history, so the old text is emitted to the run log. Any key
+    that is unknown, not GENERATED or approved refuses the whole run before a
+    call is made."""
     now = now or datetime.now(timezone.utc)
     api = api or youtube_api
     make_generator = make_generator or default_generator
 
     def body(ctx):
         store = load_store(profile)
-        todo = _pick_new(store.by_status(post_store.NEW), limit, limits)
+        old_text = {}
+        if redraft is not None:
+            keys = list(dict.fromkeys(redraft))
+            bad = [w for w in (redraft_refusal(store.get(k), k) for k in keys) if w]
+            if bad or not keys:
+                return ctx.refuse(EXIT_REFUSED, "; ".join(bad) or "no keys to redraft")
+            todo = [store.get(k) for k in keys]
+            old_text = {r["key"]: r.get("comment") for r in todo}
+        else:
+            todo = _pick_new(store.by_status(post_store.NEW), limit, limits)
+        if dry_run and redraft is not None:
+            for r in todo:
+                ctx.emit("  WOULD REDRAFT: %s  %s" % (r["key"], (r.get("youtube") or {}).get("kind")))
+            ctx.emit("%s: would redraft %d" % (ctx.tag, len(todo)))
+            problem = yt.comment_scope_problem(profile) if todo else None
+            if problem:
+                ctx.emit("%s: a real run would be REFUSED: %s" % (ctx.tag, problem))
+            return EXIT_OK, ctx.summary
         if dry_run:
             for r in todo:
                 ctx.emit("  WOULD DRAFT: %s  %s" % (r["key"], (r.get("youtube") or {}).get("kind")))
@@ -1014,6 +1050,8 @@ def draft(profile, limit=5, dry_run=False, now=None, api=None, make_generator=No
                     "chars": len(text), "issues": result.get("issues") or [],
                     "promotion": reasons, "kind": kind}
             store.mark_generated(rec["key"], text, meta)
+            if redraft is not None:
+                ctx.emit("  REDRAFT replaced: %s  old text: %r" % (rec["key"], old_text.get(rec["key"])))
             drafted.append(rec["key"])
             if reasons:
                 flagged.append(rec["key"])
@@ -1027,7 +1065,7 @@ def draft(profile, limit=5, dry_run=False, now=None, api=None, make_generator=No
                  % (ctx.tag, len(drafted), len(flagged), len(failed)))
         return EXIT_OK, ctx.summary
 
-    return _run(profile, "draft", dry_run, out, body)
+    return _run(profile, "redraft" if redraft is not None else "draft", dry_run, out, body)
 
 
 # ── classify / already_commented / post_and_verify ──────────────────────────

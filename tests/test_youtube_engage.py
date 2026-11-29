@@ -964,7 +964,7 @@ def test_the_cli_routes_each_engagement_command(env, monkeypatch, capsys):
         assert entry[-1].pop("out") is print   # no --log-file: plain print
     assert seen == [("discover", PROFILE, "llm evals", {"dry_run": True}),
                     ("find", PROFILE, {"dry_run": False}),
-                    ("draft", PROFILE, {"limit": 2, "dry_run": False}),
+                    ("draft", PROFILE, {"limit": 2, "dry_run": False, "redraft": None}),
                     ("engage", PROFILE, {"dry_run": True, "scheduled": False})]
     assert [e["channel_id"] for e in ye.engage_config(PROFILE).watch_list] == [CREATOR_B]
     assert "1 channel(s) on the watch list" in capsys.readouterr().out

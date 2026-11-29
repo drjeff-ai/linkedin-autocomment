@@ -82,12 +82,12 @@ def test_some_literal_text_from_the_file_is_in_the_policy():
     with open(REGISTER, encoding="utf-8") as f:
         raw = f.read()
     for s in ("a horror fan reacting to this one video",
-              "rule 7 contradicting rule 2 is the scariest part",
+              "rule 7 contradicting rule 2 is so mean, i love it",
               "Never claim a real paranormal experience",
               "If they float a theory, you may hint"):
         assert s in raw
     assert terato().register.voice_identity == "a horror fan reacting to this one video"
-    assert "rule 7 contradicting rule 2 is the scariest part" in terato().register.short_examples
+    assert "rule 7 contradicting rule 2 is so mean, i love it" in terato().register.short_examples
     assert "Never claim a real paranormal experience" in terato().register.extra_rules
     assert "If they float a theory, you may hint" in terato(pp.REPLY).register.extra_rules
 
