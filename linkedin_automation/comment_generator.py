@@ -451,6 +451,11 @@ RESPOND WITH JSON:
         r = self.register
         length = self.length
         craft_rules = r.craft_rules.format(cap=length.typical_cap_phrase)
+        # A register with no question endings (the own-video reply voice never asks
+        # the viewer anything) renders neither the heading nor an empty list.
+        good_endings_block = (
+            "GOOD QUESTION ENDINGS (specific, genuine):\n"
+            + r.good_question_endings + "\n\n") if r.good_question_endings else ""
         authenticity_rules = f"""
 ⛔ THREE HARD RULES ({r.article} {r.action} that breaks any of these is rejected):
 1. PUNCTUATION: Never use hyphens or em dashes as punctuation between clauses.
@@ -491,10 +496,7 @@ Sentence style:
 Rules:
 {craft_rules}
 
-GOOD QUESTION ENDINGS (specific, genuine):
-{r.good_question_endings}
-
-BAD QUESTION ENDINGS (rhetorical, filler):
+{good_endings_block}BAD QUESTION ENDINGS (rhetorical, filler):
 "huh?" / "right?" / "isn't it?" / "no?" / "yeah?"
 
 SHORT EXAMPLES (this is the target):

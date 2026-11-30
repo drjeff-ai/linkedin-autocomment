@@ -27,6 +27,9 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 REGISTER = os.path.join(HERE, "fixtures", "engagement", "youtube-register-teratomahouse.md")
 TOPFIVE_REGISTER = os.path.join(HERE, "fixtures", "engagement", "youtube-register.md")
 NAME = "teratomahouse"
+#: The fields the register's "own-video replies" section overrides (D-037 R4).
+REPLY_FIELDS = ("system_voice", "extra_rules", "tone_balance", "opening_styles",
+                    "overuse_guidance", "good_question_endings", "short_examples")
 
 LENGTH_FIELDS = [f.name for f in dataclasses.fields(pp.LengthPolicy)]
 REGISTER_FIELDS = [f.name for f in dataclasses.fields(pp.Register)]
@@ -46,7 +49,7 @@ def register():
 
 def test_the_register_copy_parses_into_every_section(register):
     assert set(register) == {"length", "register", "reply"}
-    assert set(register["reply"]) == {"system_voice", "extra_rules"}
+    assert set(register["reply"]) == set(REPLY_FIELDS)
 
 
 @pytest.mark.parametrize("field", LENGTH_FIELDS)
@@ -69,12 +72,23 @@ def test_the_register_declares_nothing_the_policy_drops(register):
 
 def test_the_reply_variant_differs_only_where_the_register_says(register):
     main, reply = terato(), terato(pp.REPLY)
-    assert reply.register.system_voice == register["reply"]["system_voice"]
-    assert reply.register.extra_rules == register["reply"]["extra_rules"]
+    for field in REPLY_FIELDS:
+        assert getattr(reply.register, field) == register["reply"][field], field
     assert reply.length == main.length and reply.input_chars == main.input_chars == 3000
     for field in REGISTER_FIELDS:
-        if field not in ("system_voice", "extra_rules"):
+        if field not in REPLY_FIELDS:
             assert getattr(reply.register, field) == getattr(main.register, field), field
+
+
+def test_the_reply_voice_is_the_creators_not_a_viewers():
+    """The two replies that read like a viewer (D-037): the viewer-voice styles,
+    examples and tone balance must not reach the reply variant."""
+    main, reply = terato().register, terato(pp.REPLY).register
+    for field in ("tone_balance", "opening_styles", "overuse_guidance", "short_examples"):
+        assert getattr(reply, field) != getattr(main, field), field
+    assert "anyone else catch" not in reply.opening_styles + reply.short_examples
+    assert "anyone else catch" in main.opening_styles
+    assert reply.good_question_endings == ""
 
 
 def test_some_literal_text_from_the_file_is_in_the_policy():
@@ -189,3 +203,29 @@ def test_the_teratoma_prompt_uses_its_voice(tmp_path, monkeypatch):
     assert pp.policy_for("youtube").register.extra_rules not in prompt
     ok, issues = g.detect_ai_patterns("i'm not scared but the alert repeating got me")
     assert any("self_positioning_opener" in i for i in issues)
+
+
+def _prompt(register_variant):
+    g = gen.AuthenticCommentGenerator("d.json", profile_name="t", platform="youtube",
+                                      variant=register_variant, register_name=NAME)
+    return g.create_authentic_comment_prompt(
+        {"author_name": "A", "text": "Video: t\n\nComment by A:\nhi"},
+        {"name": "add_insight", "instruction": "i", "example": "e"}, "add_perspective")
+
+
+def test_an_empty_question_endings_list_renders_nothing_and_a_full_one_still_renders(
+        tmp_path, monkeypatch):
+    """Both directions: the reply prompt drops the heading, the main one keeps it."""
+    monkeypatch.setattr(pm, "get_comments_dir", lambda profile_name=None: str(tmp_path))
+    monkeypatch.setattr(pm, "get_progress_file",
+                        lambda profile_name=None: str(tmp_path / "p.json"))
+    monkeypatch.setattr(pm, "get_profile_config", lambda profile_name=None: {})
+    reply, main = _prompt(pp.REPLY), _prompt(None)
+    assert "GOOD QUESTION ENDINGS" not in reply
+    assert "BAD QUESTION ENDINGS" in reply
+    assert "GOOD QUESTION ENDINGS (specific, genuine):\n\"did anyone else catch" in main
+    r = terato(pp.REPLY).register
+    assert r.tone_balance in reply and r.opening_styles in reply
+    assert r.short_examples in reply and r.overuse_guidance in reply
+    assert "You made this video." in reply
+    assert terato().register.tone_balance not in reply
