@@ -1977,7 +1977,9 @@ engagement adapter, §12):
   already in the store, in any state, or in the ledger, is never re-added.
 - `youtube-draft --limit N` (`draft`; `--redraft KEY...` rewrites unapproved GENERATED drafts through the same path, refusing unknown, non-GENERATED or approved keys, logging the old text): the shared generator with the YouTube
   policy (the reply variant for replies). A video's input is its title,
-  description, the description's chapter lines and up to 20 top comments
+  its description with sponsor and link lines stripped (`clean_description`,
+  DEC-080; the stored record keeps the raw text), the description's chapter
+  lines and up to 20 top comments
   (`commentThreads.list order=relevance`, 1 unit); a reply's is our video's
   title (local first, else `videos.list`) and the viewer's comment. No
   transcript, nothing outside the API. The result is GENERATED and
@@ -2046,6 +2048,20 @@ Pacific date. Each pacing refusal carries the time the next comment is allowed.
 `api_usage.jsonl` before it is made (`_Google.spend`); a call that would go
 over the daily limit is not made. One comment costs 53 units with a one-page
 dedupe (1 identity + 1 dedupe + 50 insert + 1 verify), at most 55.
+
+**No-content skip (R5, D-038, DEC-080).** Before the top-comments read and any
+OpenAI call, a video whose cleaned description has no line of 3 or more words,
+no chapter lines, and whose title is under 6 words is not drafted: it goes to
+TRASH with `youtube_no_content` (not an auto reason, so a re-find leaves it and
+a person can restore it). The run line counts `skipped_no_content=N` and logs
+each key with its title. `--redraft` of such a key trashes it instead of
+replacing its draft. Top comments do not count as content.
+
+*Verification anchor (11, R5): 2026-11-30, branch `r5-sponsor-strip-skip`;
+`tests/test_youtube_sponsor_strip.py` drops one line per pattern, keeps a
+chapter line with a URL and plain story text, and fires and withholds the skip
+(six-word title, one story line, chapters), with no Google or OpenAI call and
+no usage line on a skip, no revival by a re-find, and the redraft trashing.*
 
 *Verification anchor (11, R3): 2026-11-29, branch `r3-register-slots-flags`;
 `tests/test_youtube_review_flags.py` fires and withholds each review flag,

@@ -52,7 +52,7 @@ Source of the YouTube `PlatformPolicy` (D-027 Y1). The coder copies each field b
   8. No summarising the video back to the creator
 - good_question_endings: "\"did this hold on bigger models\"\n\"what did the eval set look like\"\n\"how long did the fine-tune take\"\n\"would this work without the GPU\""
 - short_examples: "\"eval drift is the bit nobody covers\"\n\"did this hold on longer contexts? i saw it fall off past 32k\"\n\"fair, though the benchmark choice is doing a lot of work here\"\n\"the side by side at 4:10 made it click\"\n\"how long did the fine-tune take on that setup\""
-- extra_rules: "\n\nTHIS IS A YOUTUBE COMMENT UNDER SOMEONE ELSE'S VIDEO:\n- You are a viewer, not a creator. Nothing in the comment may promote anything.\n- No greeting, no sign-off, no 'great video' opener.\n- Never claim you watched a part the input does not describe. If only the title and description are known, react to those.\n- One thought. Stop when it lands.\n- Emoji only if the video itself is playful, and never more than one."
+- extra_rules: "\n\nTHIS IS A YOUTUBE COMMENT UNDER SOMEONE ELSE'S VIDEO:\n- You are a viewer, not a creator. Nothing in the comment may promote anything.\n- No greeting, no sign-off, no 'great video' opener.\n- Never claim you watched a part the input does not describe. If only the title and description are known, react to those.\n- Ignore ads, sponsors, deals, discount codes and links in the description. Never mention them, or promotion in general.\n- One thought. Stop when it lands.\n- Emoji only if the video itself is playful, and never more than one."
 
 ## own-video replies (replies to comments on our own Shorts)
 Same register, with these differences:

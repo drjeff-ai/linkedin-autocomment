@@ -110,6 +110,8 @@ OUTCOMES = (POSTED_VISIBLE, POSTED_HELD, FAILED)
 REASON_POST_FAILED = "youtube_post_failed"
 REASON_AMBIGUOUS = "youtube_ambiguous"
 REASON_COMMENTS_DISABLED = "youtube_comments_disabled"
+#: A video with nothing to react to once sponsor text is stripped (DEC-080).
+REASON_NO_CONTENT = "youtube_no_content"
 
 # Refusals.
 REFUSE_WINDOW = "outside_window"
@@ -905,13 +907,62 @@ def parse_chapters(description):
             if CHAPTER_RE.match(line)]
 
 
+#: Description lines naming one of these are sponsor or link-block text and are
+#: dropped from the draft input (DEC-080). Input filtering, not prompt text.
+#: Each is a regex, matched case-insensitively. A word start anchors the ones a
+#: story could contain inside another word ("ideal" is not a "deal").
+SPONSOR_PATTERNS = (
+    r"use code", r"promo code", r"coupon", r"% off", r"\bsponsor", r"\bdeals?\b",
+    r"discount", r"affiliate", r"patreon", r"merch", r"newsletter", r"my links",
+    r"follow me", r"\bsubscribe", r"business inquiries",
+)
+SPONSOR_RE = re.compile("|".join(SPONSOR_PATTERNS), re.IGNORECASE)
+URL_RE = re.compile(r"https?:|www\.|\b[\w-]+\.[a-z]{2,}/", re.IGNORECASE)
+
+
+def clean_description(text):
+    """``text`` without sponsor and link lines (DEC-080). Chapter lines always
+    stay. A line with a URL or a ``SPONSOR_PATTERNS`` hit goes, and so does a
+    line with no letters; runs of blank lines collapse. Pure: the stored
+    record and the Review card keep the raw text."""
+    kept = []
+    for line in (text or "").splitlines():
+        line = line.rstrip()
+        if CHAPTER_RE.match(line):
+            kept.append(line)
+        elif not line.strip():
+            if kept and kept[-1]:
+                kept.append("")
+        elif URL_RE.search(line) or SPONSOR_RE.search(line) \
+                or not any(ch.isalpha() for ch in line):
+            continue
+        else:
+            kept.append(line)
+    return "\n".join(kept).strip()
+
+
+def has_no_content(rec):
+    """True when a video has nothing to react to: its cleaned description has
+    no line of 3 or more words, no chapters, and its title is under 6 words.
+    Top comments do not count (DEC-080)."""
+    yd = rec.get("youtube") or {}
+    cleaned = clean_description(yd.get("description"))
+    if parse_chapters(cleaned):
+        return False
+    if any(len(ln.split()) >= 3 for ln in cleaned.splitlines()):
+        return False
+    return len((yd.get("title") or "").split()) < 6
+
+
 def video_input(rec, top_comments):
-    """The generator's input for a video: title, description, chapters, up to
-    20 top comments. Labels only; no instruction is added here."""
+    """The generator's input for a video: title, cleaned description (sponsor
+    and link lines dropped), chapters, up to 20 top comments. Labels only; no
+    instruction is added here."""
     yd = rec.get("youtube") or {}
     parts = ["Title: %s" % (yd.get("title") or "")]
-    if yd.get("description"):
-        parts.append("Description:\n%s" % yd["description"])
+    cleaned = clean_description(yd.get("description"))
+    if cleaned:
+        parts.append("Description:\n%s" % cleaned)
     chapters = parse_chapters(yd.get("description"))
     if chapters:
         parts.append("Chapters:\n" + "\n".join(chapters))
@@ -1034,9 +1085,19 @@ def draft(profile, limit=5, dry_run=False, now=None, api=None, make_generator=No
         titles = _local_titles(profile)
         gens = {}
         drafted, failed, flagged, review_flagged = [], [], [], []
+        skipped_no_content = []
         for rec in todo:
             yd = rec.get("youtube") or {}
             kind = yd.get("kind")
+            if kind == KIND_VIDEO and has_no_content(rec):
+                # Before any Google or OpenAI call (DEC-080).
+                rec.update(status=post_store.TRASH, trash_reason=REASON_NO_CONTENT,
+                           updated_at=yt.utc_z(now))
+                skipped_no_content.append(rec["key"])
+                ctx.emit("  SKIPPED no content: %s  %r  -> TRASH (%s)%s" % (
+                    rec["key"], yd.get("title"), REASON_NO_CONTENT,
+                    "; its old draft was not replaced" if redraft is not None else ""))
+                continue
             try:
                 if kind == KIND_VIDEO:
                     try:
@@ -1095,11 +1156,13 @@ def draft(profile, limit=5, dry_run=False, now=None, api=None, make_generator=No
                 "  review flags: %s" % ", ".join(meta["flags"]) if meta["flags"] else ""))
         store.save()
         ctx.summary.update(drafted=drafted, failed=failed, flagged=flagged,
-                           review_flagged=review_flagged)
+                           review_flagged=review_flagged,
+                           skipped_no_content=skipped_no_content)
         ctx.emit("%s: drafted %d (GENERATED, waiting for approval in Review, YouTube "
                  "tab), %d flagged by the no-promotion check, %d with review flags "
-                 "(slot or repeated opening), %d not drafted"
-                 % (ctx.tag, len(drafted), len(flagged), len(review_flagged), len(failed)))
+                 "(slot or repeated opening), %d not drafted, skipped_no_content=%d"
+                 % (ctx.tag, len(drafted), len(flagged), len(review_flagged), len(failed),
+                    len(skipped_no_content)))
         return EXIT_OK, ctx.summary
 
     return _run(profile, "redraft" if redraft is not None else "draft", dry_run, out, body)
