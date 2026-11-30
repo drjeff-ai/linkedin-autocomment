@@ -1924,7 +1924,12 @@ the golden test parses; nothing reads the strategy repo at runtime.
 **Named registers (Y2-T, D-033, DEC-077).** A profile picks its YouTube voice
 with `engagement.register`. Absent or `"default"` is the policy above,
 unchanged. `"teratomahouse"` is `content/engagement/youtube-register-teratomahouse.md`,
-copied verbatim (DEC-005), with its own-video reply variant.
+copied verbatim (DEC-005), with its own-video reply variant. Since R4 (D-037)
+the reply variant overrides seven fields, not two: `system_voice`, `extra_rules`,
+`tone_balance`, `opening_styles`, `overuse_guidance`, `good_question_endings`
+and `short_examples`, so it does not inherit the viewer-voice styles. Its
+`good_question_endings` is empty, and `create_authentic_comment_prompt` then
+renders neither that heading nor a blank list.
 `platform_policy.NAMED_REGISTERS` holds them as `{(platform, name): {variant:
 policy}}`. `policy_for(platform, variant, register_name)` returns one, and an
 unknown name or variant raises, never falls back. `register_names(platform)`
@@ -2049,7 +2054,7 @@ With the flags disabled 5 of its 9 tests went red.*
 
 *Verification anchor (11, Y2-T): 2026-11-27, branch `y2t-teratoma-comments`;
 `tests/test_youtube_register_teratomahouse.py` compares every length and
-register field and the reply variant's two fields with the fixture copy,
+register field and (since R4, 2026-11-30) the reply variant's seven fields with the fixture copy,
 spot-checks raw text, refuses unknown names and variants, refuses six bad
 `register` values at config load, and drives the validator, generator, draft
 and prompt in the named register. `tests/test_youtube_policy_golden.py`,
