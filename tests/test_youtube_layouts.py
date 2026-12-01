@@ -170,7 +170,9 @@ def test_layout_keys_are_read(env):
     ({"video_suffix": "-vertical"}, "video_suffix must end in .mp4"),
     ({"video_suffix": ".mp4"}, "video_suffix must end in .mp4"),
     ({"video_suffix": " -vertical.mp4"}, "video_suffix must end in .mp4"),
-    ({"video_suffix": ["-vertical.mp4"]}, "video_suffix must end in .mp4"),
+    ({"video_suffix": []}, "video_suffix must end in .mp4"),
+    ({"video_suffix": ["-vertical.mp4", "-x"]}, "video_suffix must end in .mp4"),
+    ({"video_suffix": [7]}, "video_suffix must end in .mp4"),
 ])
 def test_bad_layout_values_are_refused_at_config_load(env, change, msg):
     _overlay(env).update(change)

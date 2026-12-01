@@ -292,6 +292,8 @@ header {
 
 .btn-primary:hover { background: #ddd; border-color: #ddd; }
 
+.ytp-bad { padding:0.6rem 0.8rem; border-radius:6px; background:rgba(255,90,90,0.12); color:#ff9a9a; font-size:0.82rem; }
+.ytp-ok { padding:0.6rem 0.8rem; border-radius:6px; background:rgba(80,200,120,0.12); color:#6fd694; font-size:0.82rem; }
 .btn-danger {
   border-color: var(--red);
   color: var(--red);
@@ -1715,6 +1717,31 @@ header {
            border-radius:6px;background:rgba(255,170,0,0.12);color:#ffcc66;font-size:0.82rem"></div>
     </div>
 
+    <!-- YouTube Shorts publishing (R6). Shown only for a profile with a
+         YouTube channel. Reads local files; "Check for new videos" is local
+         too; "Upload next now" posts to YouTube, after a confirmation that
+         names the videos. -->
+    <div class="schp-card" id="ytpCard" style="display:none">
+      <div class="panel-header">
+        <div>
+          <div class="panel-title">YouTube Shorts publishing</div>
+          <div class="panel-subtitle" id="ytpHeader">Loading…</div>
+        </div>
+        <div style="display:flex;gap:0.5rem;align-items:center">
+          <button class="btn" id="ytpIntakeBtn" onclick="ytpIntake()">Check for new videos</button>
+          <button class="btn btn-primary" id="ytpUploadBtn" onclick="ytpUpload()">Upload next now</button>
+        </div>
+      </div>
+      <div id="ytpQuota" style="font-size:0.82rem;color:var(--text-dim);margin-bottom:0.6rem"></div>
+      <div id="ytpResult" style="margin-bottom:0.6rem"></div>
+      <div id="ytpAttention" class="ytp-bad" style="display:none;margin-bottom:0.6rem"></div>
+      <div id="ytpItems" style="max-height:18rem;overflow:auto"></div>
+      <details style="margin-top:0.6rem">
+        <summary style="font-size:0.8rem;color:var(--text-dim);cursor:pointer">Upload log (last 10 lines)</summary>
+        <pre id="ytpLog" style="font-size:0.72rem;white-space:pre-wrap;margin:0.4rem 0 0"></pre>
+      </details>
+    </div>
+
     <!-- Per (profile, platform) Buffer settings. Hidden by default so the
          queue stays the default view; opened with the "Settings" button
          above. The API key VALUE is never entered or displayed here - only
@@ -2185,6 +2212,7 @@ function switchProfile() {
   if (reviewPlatform === 'youtube') loadYoutubeEngage();
   loadLifecycle();
   loadAutomations();
+  ytpLoad();
   // Every automation panel re-reads for the new profile, so none keeps
   // showing the previous profile's jobs (or its "off" banner).
   loadScheduler();
@@ -3504,6 +3532,7 @@ function switchMode(mode) {
     loadScheduledQueue();
     schpLoadCalendar();
     schpLoadBooks();
+    ytpLoad();
     loadDrain(true);
     loadFirstCommentDrain();
   }
@@ -3858,6 +3887,122 @@ function schpRow(r, readOnly) {
           schpEsc(bits.join(' · ')) + '</div>' +
       '</div>' +
     '</div></div>';
+}
+
+// ─── YouTube Shorts publishing (R6) ─────────────────────────────────────
+//
+// Every response is checked against the profile that asked for it, so a slow
+// answer for the old profile cannot repaint the new profile's panel (D-034).
+
+async function ytpLoad() {
+  const card = document.getElementById('ytpCard');
+  const profile = currentProfile;
+  if (!profile) return;
+  // Clear first: the previous profile's rows must never sit under a new header.
+  card.style.display = 'none';
+  document.getElementById('ytpResult').innerHTML = '';
+  let d;
+  try {
+    const res = await fetch(`/api/youtube/${encodeURIComponent(profile)}/publishing`);
+    d = await res.json();
+  } catch (e) { return; }
+  if (profile !== currentProfile) return;
+  if (!d.configured) return;
+  card.style.display = '';
+  ytpPaint(d);
+}
+
+function ytpPaint(d) {
+  const c = d.counts || {};
+  const red = d.runway_days < 3;
+  const hdr = document.getElementById('ytpHeader');
+  hdr.textContent = `${c.live || 0} live · ${c.scheduled || 0} scheduled` +
+    (d.last_scheduled ? ` through ${d.last_scheduled}` : '') +
+    ` · ${c.queued || 0} queued · ${d.runway_days} days of runway`;
+  hdr.style.color = red ? '#ff8080' : '';
+  hdr.style.fontWeight = red ? '600' : '';
+  const q = d.quota || {};
+  document.getElementById('ytpQuota').textContent =
+    `Quota today: ${q.used} of ${q.limit} used; room for about ${q.uploads_left} more upload(s).` +
+    ((c.failed || c.attempting) ? ` ${(c.failed || 0) + (c.attempting || 0)} item(s) failed or unresolved.` : '');
+  const box = document.getElementById('ytpAttention');
+  const lines = [];
+  (d.skipped || []).forEach(s => lines.push(
+    '<li><strong>' + schpEsc(s.folder) + '</strong>: ' + schpEsc(s.plain) + ' Nothing was added.</li>'));
+  if (d.new_folders && d.new_folders.length) lines.push(
+    '<li>' + d.new_folders.length + ' new folder(s) not added yet: ' +
+    schpEsc(d.new_folders.join(', ')) + '. Press "Check for new videos".</li>');
+  if (d.intake_note) lines.push('<li>Could not check the content folders: ' + schpEsc(d.intake_note) + '</li>');
+  if (lines.length) {
+    box.style.display = '';
+    box.innerHTML = '<strong>Needs attention</strong><ul style="margin:0.3rem 0 0 1.1rem">' + lines.join('') + '</ul>';
+  } else { box.style.display = 'none'; box.innerHTML = ''; }
+  const items = d.items || [];
+  document.getElementById('ytpItems').innerHTML = items.length
+    ? '<table style="width:100%;font-size:0.8rem;border-collapse:collapse">' +
+      '<tr style="color:var(--text-dim);text-align:left"><th>Item</th><th>State</th><th>Publishes (PT)</th><th>Thumbnail</th></tr>' +
+      items.map(i => '<tr><td>' + schpEsc(i.id) + '</td><td>' + schpEsc(i.state) +
+        (i.error ? ' <span style="color:#ff8080">(' + schpEsc(i.error) + ')</span>' : '') +
+        '</td><td>' + schpEsc(i.publish_pt || '—') + '</td><td>' + schpEsc(i.thumbnail) + '</td></tr>').join('') +
+      '</table>'
+    : '<div style="color:var(--text-dim);font-size:0.8rem">No videos yet.</div>';
+  document.getElementById('ytpLog').textContent = (d.log_tail || []).join('\n') || '(no log yet)';
+}
+
+function ytpSay(html) { document.getElementById('ytpResult').innerHTML = html; }
+
+function ytpLines(r) {
+  return '<pre style="font-size:0.75rem;white-space:pre-wrap;margin:0.3rem 0 0">' +
+    schpEsc((r.lines || []).join('\n')) + '</pre>';
+}
+
+async function ytpPost(path, body) {
+  const profile = currentProfile;
+  const res = await fetch(`/api/youtube/${encodeURIComponent(profile)}/publishing/${path}`, {
+    method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(body || {})});
+  const r = await res.json();
+  return {profile: profile, ok: res.ok && r.ok, r: r};
+}
+
+async function ytpIntake() {
+  const btn = document.getElementById('ytpIntakeBtn');
+  btn.disabled = true;
+  try {
+    const {profile, ok, r} = await ytpPost('intake', {});
+    if (profile !== currentProfile) return;
+    ytpSay((ok ? '<div class="ytp-ok">' : '<div class="ytp-bad">') +
+      (ok ? `Checked: ${(r.new || []).length} new video(s) added.` : schpEsc(r.refused || r.error || 'Check failed.')) +
+      '</div>' + ytpLines(r));
+  } catch (e) { ytpSay('<div class="ytp-bad">' + schpEsc(e.message) + '</div>'); }
+  finally { btn.disabled = false; ytpLoad(); }
+}
+
+async function ytpUpload() {
+  const btn = document.getElementById('ytpUploadBtn');
+  btn.disabled = true;
+  try {
+    const plan = await ytpPost('upload', {dry_run: true});
+    if (plan.profile !== currentProfile) return;
+    if (!plan.ok) {
+      ytpSay('<div class="ytp-bad">' + schpEsc(plan.r.refused || plan.r.error || 'Cannot upload.') + '</div>' + ytpLines(plan.r));
+      return;
+    }
+    const w = plan.r.would_upload || [];
+    if (!w.length) { ytpSay('<div class="panel-subtitle">Nothing to upload right now.</div>' + ytpLines(plan.r)); return; }
+    const names = w.map(x => x[0] + ' (' + x[1].slice(0, 10) + ')').join('\n');
+    if (!confirm(`Upload ${w.length} video(s) to YouTube now? They go up private and publish on the dates shown.\n\n${names}`)) return;
+    ytpSay('<div class="panel-subtitle">Uploading… this can take several minutes. Keep this page open.</div>');
+    const done = await ytpPost('upload', {confirm: true});
+    if (done.profile !== currentProfile) return;
+    const n = (done.r.uploaded || []).length;
+    const stop = done.r.stopped;
+    const good = done.ok || (stop && n > 0 && stop.quota);
+    ytpSay((good ? '<div class="ytp-ok">' : '<div class="ytp-bad">') +
+      (done.ok ? `Uploaded ${n} video(s).`
+        : stop ? `Uploaded ${n} video(s), then stopped: ` + schpEsc(stop.error || 'stopped')
+        : schpEsc(done.r.refused || done.r.error || 'Upload failed.')) + '</div>' + ytpLines(done.r));
+  } catch (e) { ytpSay('<div class="ytp-bad">' + schpEsc(e.message) + '</div>'); }
+  finally { btn.disabled = false; ytpLoad(); }
 }
 
 // ─── Books and holds (F7) ───────────────────────────────
