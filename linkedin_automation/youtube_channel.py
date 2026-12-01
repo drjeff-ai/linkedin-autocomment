@@ -143,7 +143,8 @@ class YouTubeConfig:
     category_id: str
     thumbnail_units: int = DEFAULT_THUMBNAIL_UNITS
     item_prefix: str = DEFAULT_ITEM_PREFIX
-    video_suffix: str = DEFAULT_VIDEO_SUFFIX
+    #: One suffix, or a tuple tried in order (the first file that matches wins).
+    video_suffix: object = DEFAULT_VIDEO_SUFFIX
     metadata_format: str = METADATA_SHORTS_SECTION
 
 
@@ -222,10 +223,18 @@ def _layout(raw, where):
         raise YouTubeRefused("%s.item_prefix must be letters only, like \"C\" or "
                              "\"TH\", got %r" % (where, prefix))
     suffix = raw.get("video_suffix", DEFAULT_VIDEO_SUFFIX)
-    if (not isinstance(suffix, str) or suffix != suffix.strip()
-            or not suffix.lower().endswith(".mp4") or len(suffix) <= len(".mp4")):
-        raise YouTubeRefused("%s.video_suffix must end in .mp4, like \"-vertical.mp4\", "
-                             "got %r" % (where, suffix))
+    bad = ("%s.video_suffix must end in .mp4, like \"-vertical.mp4\" (or be a list "
+           "of such suffixes), got %r" % (where, suffix))
+
+    def _one_ok(x):
+        return (isinstance(x, str) and x == x.strip()
+                and x.lower().endswith(".mp4") and len(x) > len(".mp4"))
+    if isinstance(suffix, list):
+        if not suffix or not all(_one_ok(x) for x in suffix):
+            raise YouTubeRefused(bad)
+        suffix = tuple(suffix)
+    elif not _one_ok(suffix):
+        raise YouTubeRefused(bad)
     fmt = raw.get("metadata_format", METADATA_SHORTS_SECTION)
     if fmt not in METADATA_FORMATS:
         raise YouTubeRefused("%s.metadata_format must be one of %s, got %r"
@@ -462,7 +471,16 @@ def shorts_fields(shorts, missing="YouTube Shorts section has no %s"):
 
 def find_vertical_mp4(folder, suffix=DEFAULT_VIDEO_SUFFIX):
     """``(path, None)`` for the folder's one mp4 ending in ``suffix``, else
-    ``(None, reason)``. A horizontal mp4 is never used."""
+    ``(None, reason)``. A horizontal mp4 is never used. ``suffix`` may be a
+    list or tuple: they are tried in order and the first that finds a file
+    wins. A suffix that matches several files is an error, not a fall-through."""
+    if not isinstance(suffix, str):
+        suffixes = tuple(suffix)
+        for one in suffixes:
+            path, reason = find_vertical_mp4(folder, one)
+            if path or not reason.startswith("no "):
+                return path, reason
+        return None, "no " + " or ".join(suffixes)
     exact = os.path.join(folder, os.path.basename(folder) + suffix)
     if os.path.isfile(exact):
         return exact, None
@@ -1167,7 +1185,8 @@ def schedule(profile, max_uploads=None, dry_run=False, now=None, api=None, out=p
                         if r.get("status") == QUEUED and r.get("publish_at")),
                        key=lambda i: (state["items"][i]["publish_at"],
                                       _order_key(i, prefix=cfg.item_prefix)))
-        summary.update(dated=assigned, uploaded=[], skipped=[], stopped=None, remaining=[])
+        summary.update(dated=assigned, uploaded=[], skipped=[], stopped=None, remaining=[],
+                       would_upload=[])
         ledger = load_quota(profile)
         day = quota_day(now)
         if dry_run:
@@ -1187,6 +1206,7 @@ def schedule(profile, max_uploads=None, dry_run=False, now=None, api=None, out=p
                     continue
                 projected += cfg.upload_units
                 n += 1
+                summary["would_upload"].append((item_id, rec["publish_at"]))
                 out("  WOULD UPLOAD: %s  publishAt %s (%s)"
                     % (item_id, rec["publish_at"], _local_label(rec["publish_at"], cfg.tz)))
             out("%s: would date %d, would upload %d; quota %d of %d on %s"
@@ -1531,6 +1551,93 @@ def status(profile, now=None, out=print):
         return EXIT_OK, summary
 
     return _run(profile, "status", False, out, body)
+
+
+# ── publishing view (R6) ────────────────────────────────────────────────────
+
+UPLOAD_LOG_RELPATH = os.path.join("logs", "youtube-upload.log")
+UPLOAD_LOG_TAIL = 10
+
+
+def plain_skip_reason(reason):
+    """A skipped folder's intake reason, in words a person can act on."""
+    r = reason or ""
+    if r == "no youtube.md":
+        return "The folder has no youtube.md file."
+    if r.startswith("no ") and ".mp4" in r:
+        return "No video file ending in %s." % r[3:]
+    if ".mp4 files, expected one" in r:
+        return "More than one matching video file (%s)." % r
+    if r.startswith("no YouTube Shorts section"):
+        return "youtube.md has no YouTube Shorts section."
+    return "youtube.md needs fixing: %s." % r if r else "Unknown reason."
+
+
+def _tail(path, n):
+    try:
+        with open(path, encoding="utf-8", errors="replace") as f:
+            return f.read().splitlines()[-n:]
+    except OSError:
+        return []
+
+
+def publishing_view(profile, now=None):
+    """Everything the dashboard's YouTube publishing panel shows, from local
+    files only: no Google call, and nothing is written (intake runs as a dry
+    run, so the skip reasons are intake's own). Raises :class:`YouTubeRefused`
+    when the profile has no YouTube channel."""
+    now = now or datetime.now(timezone.utc)
+    cfg = youtube_config(profile)
+    state = load_state(profile)
+    ledger = load_quota(profile)
+    day = quota_day(now)
+    used = quota_used(ledger, day)
+    items = []
+    for item_id, rec in state["items"].items():
+        shown = display_state(rec, now)
+        iso = rec.get("publish_at")
+        when = parse_instant(iso)
+        items.append({
+            "id": item_id, "title": rec.get("title") or "", "state": shown,
+            "publish_at": iso,
+            "publish_pt": _local_label(iso, PACIFIC) if when else None,
+            "video_id": rec.get("video_id"),
+            "thumbnail": thumbnail_label(rec),
+            "error": rec.get("error"),
+        })
+    items.sort(key=lambda r: (r["publish_at"] or "~",
+                              _order_key(r["id"], prefix=cfg.item_prefix)))
+    counts = Counter(i["state"] for i in items)
+    scheduled = [parse_instant(i["publish_at"]) for i in items
+                 if i["state"] == "scheduled" and i["publish_at"]]
+    scheduled = [w for w in scheduled if w]
+    last = max(scheduled).astimezone(PACIFIC).date() if scheduled else None
+    today = now.astimezone(PACIFIC).date()
+    runway = max(0, (last - today).days) if last else 0
+    lines = []
+    code, summary = intake(profile, dry_run=True, now=now, out=lines.append)
+    if code == EXIT_OK:
+        skipped = [{"folder": f, "reason": r, "plain": plain_skip_reason(r)}
+                   for f, r in summary.get("skipped", [])]
+        new_folders = list(summary.get("new", []))
+        intake_note = None
+    else:
+        skipped, new_folders = None, None
+        intake_note = summary.get("refused") or "intake could not check the folders"
+    left = max(0, (cfg.daily_limit - used - CHANNEL_CHECK_UNITS) // cfg.upload_units)
+    return {
+        "configured": True, "profile": profile,
+        "counts": {k: counts.get(k, 0) for k in
+                   ("live", "scheduled", "queued", "attempting", "failed")},
+        "items": items,
+        "last_scheduled": last.isoformat() if last else None,
+        "runway_days": runway,
+        "skipped": skipped, "new_folders": new_folders, "intake_note": intake_note,
+        "quota": {"day": day, "used": used, "limit": cfg.daily_limit,
+                  "upload_units": cfg.upload_units, "uploads_left": left},
+        "log_tail": _tail(os.path.join(pm.DATA_ROOT, UPLOAD_LOG_RELPATH),
+                          UPLOAD_LOG_TAIL),
+    }
 
 
 # ── calendar source (U1) ────────────────────────────────────────────────────

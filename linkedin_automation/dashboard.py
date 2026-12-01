@@ -1335,6 +1335,63 @@ def youtube_engage_status(profile_name):
     return jsonify(youtube_engage.status_view(profile_name))
 
 
+# ── YouTube publishing (R6) ─────────────────────────────────────────────────
+# The same functions the CLI runs (``youtube_channel.intake`` and ``schedule``),
+# with their output lines returned to the page. The view reads local files only.
+
+def _publishing_result(code, summary, lines, **extra):
+    # A run that stopped part way (the daily quota, an API error) is an outcome
+    # the page reports, not a failed request: ``ok`` is false and ``stopped``
+    # says why, with what was uploaded before it.
+    stopped = summary.get("stopped")
+    status = 200 if code == youtube_channel.EXIT_OK or stopped else (
+        409 if code in (youtube_channel.EXIT_REFUSED,
+                        youtube_channel.EXIT_PRODUCTION_REFUSED) else 502)
+    return jsonify({"ok": code == youtube_channel.EXIT_OK, "exit_code": code,
+                    "lines": lines, "refused": summary.get("refused"),
+                    **extra}), status
+
+
+@app.route('/api/youtube/<profile_name>/publishing', methods=['GET'])
+def youtube_publishing_view(profile_name):
+    """Queue, folders that need attention, quota, runway and the log tail.
+    Local files only; no Google call."""
+    try:
+        return jsonify(youtube_channel.publishing_view(profile_name))
+    except youtube_channel.YouTubeRefused as exc:
+        return jsonify({"configured": False, "reason": str(exc)})
+
+
+@app.route('/api/youtube/<profile_name>/publishing/intake', methods=['POST'])
+def youtube_publishing_intake(profile_name):
+    """"Check for new videos": ``youtube-intake``, for real. Local only."""
+    lines = []
+    code, summary = youtube_channel.intake(profile_name, out=lines.append)
+    return _publishing_result(code, summary, lines, new=summary.get("new", []),
+                              skipped=[list(x) for x in summary.get("skipped", [])])
+
+
+@app.route('/api/youtube/<profile_name>/publishing/upload', methods=['POST'])
+def youtube_publishing_upload(profile_name):
+    """"Upload next now": ``youtube-schedule``. ``{"dry_run": true}`` returns
+    what would upload and when, and sends nothing. ``{"confirm": true}`` uploads
+    to YouTube. Neither is a 400, so a stray POST never uploads."""
+    body = (request.json if request.is_json else None) or {}
+    dry_run = body.get("dry_run") is True
+    if not dry_run and body.get("confirm") is not True:
+        return jsonify({"error": "send {\"dry_run\": true} to preview or "
+                                 "{\"confirm\": true} to upload"}), 400
+    lines = []
+    code, summary = youtube_channel.schedule(profile_name, dry_run=dry_run,
+                                             out=lines.append)
+    return _publishing_result(
+        code, summary, lines, dry_run=dry_run,
+        would_upload=[list(x) for x in summary.get("would_upload", [])],
+        uploaded=[x if isinstance(x, str) else list(x)
+                  for x in summary.get("uploaded", [])],
+        stopped=summary.get("stopped"))
+
+
 @app.route('/api/youtube/<profile_name>/discover', methods=['POST'])
 def youtube_discover(profile_name):
     """Suggest channels for ``{"query"}``. Spends 101 quota units; adds nothing."""

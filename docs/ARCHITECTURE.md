@@ -1638,7 +1638,7 @@ out; each default is the topfive layout:
 | key | default | teratomahouse |
 |---|---|---|
 | `item_prefix` (letters only) | `C` | `TH` |
-| `video_suffix` (ends in `.mp4`) | `-vertical.mp4` | `-vertical-post.mp4` |
+| `video_suffix` (ends in `.mp4`; a string, or a list tried in order, first match wins) | `-vertical.mp4` (Top Five's live config: `["-vertical-post.mp4", "-vertical.mp4"]`) | `-vertical-post.mp4` |
 | `metadata_format` | `shorts_section` | `title_sections` |
 
 A bad value refuses at config load. The metadata format is only ever what the
@@ -1780,6 +1780,20 @@ lock both ways, atomic writes, the import's mapping and idempotence and
 conflicts, cutover's refusals and dry run, auth, the calendar route, and a
 socket guard shown to fail on a real connect. video-publisher's
 `tests/test_moved_brands.py` covers each refusing path both ways.*
+
+*Publishing panel (R6, D-039).* The dashboard's Scheduled Posting section
+shows a YouTube card for a profile with a YouTube channel (`ytpCard`, redrawn
+by `switchProfile` and dropped if a late answer is for another profile).
+`GET /api/youtube/<p>/publishing` is `youtube_channel.publishing_view`: local
+files only; it runs `intake(dry_run=True)` for the skipped and new folders, so
+the panel and the CLI cannot disagree; runway is days from today (Pacific) to
+the last `scheduled` video. `POST .../publishing/intake` runs `intake`;
+`POST .../publishing/upload` runs `schedule`, and needs `{"dry_run": true}`
+(the page's confirmation list) or `{"confirm": true}`. Both take the channel
+lock (409 when busy) and the daily quota stop. A run stopped part way returns
+200 with `ok` false and `stopped`. *Verification anchor (10.13, R6):
+2026-12-01, branch `r6-dashboard-youtube-publishing`;
+`tests/test_youtube_publishing_dashboard.py`.*
 
 ### 10.14 Instagram through Buffer (I1, D-030, DEC-071, DEC-072)
 
