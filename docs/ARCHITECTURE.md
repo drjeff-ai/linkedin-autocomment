@@ -1627,6 +1627,8 @@ upload. A token that records no scopes (teratomahouse's) is built with
 `LEGACY_SCOPES` (`youtube.upload`, `youtube`), the request it sent before.
 `yt.comment_scope_problem(profile)` is the comment gate (§11).
 
+**Missing root (R7).** `intake` and `schedule` refuse before any Google call when `content_root` is not a folder: `content_root <path> is not available. Is Google Drive for desktop running and signed in?` The publishing view shows that line as its intake note.
+
 **Config.** `scheduled_posting.platforms.youtube` of a profile:
 `vp_brand`, `vp_root`, `channel_id`, `content_root`, `publish_time`, `tz`,
 `per_day`, optional `quota {daily_limit, upload_units, comment_units,
@@ -1639,10 +1641,11 @@ out; each default is the topfive layout:
 |---|---|---|
 | `item_prefix` (letters only) | `C` | `TH` |
 | `video_suffix` (ends in `.mp4`; a string, or a list tried in order, first match wins) | `-vertical.mp4` (Top Five's live config: `["-vertical-post.mp4", "-vertical.mp4"]`) | `-vertical-post.mp4` |
-| `metadata_format` | `shorts_section` | `title_sections` |
+| `metadata_format` (a string, or a list: the first layout that yields fields wins) | `shorts_section` | `title_sections` (Top Five's live config: `["shorts_section", "title_sections"]`) |
 
 A bad value refuses at config load. The metadata format is only ever what the
-config says; nothing detects it from a file, and each parser skips a file in
+config says (a list tries each in order; when none yields fields the skip reason
+names every layout tried); nothing detects it from a file, and each parser skips a file in
 the other layout (`no YouTube Shorts section in youtube.md`, `youtube.md has
 no ## Title section`).
 
@@ -1713,7 +1716,7 @@ state file:
 
 **Thumbnails (V2, DEC-068).** The poster is exactly
 `<source_folder>/<folder name>-poster-vertical.png`. There is no other name
-and no fallback. The folder must sit under `content_root`, so imported `aif-c01`
+and no fallback. The folder is the same-named folder under the *current* `content_root` (or its `_posted/`) when one exists, else the stored `source_folder` (R7, D-040: items queued from an older root upload and take their poster from the new one, with the stored `media_path` as the fallback). The folder must sit under `content_root`, so imported `aif-c01`
 items, whose folders are in video-publisher, have none. A JPEG or PNG at or
 under 2 MB is sent as it is. Anything else becomes a JPEG copy under 2 MB at
 `data/<p>/youtube/thumbnails/<item>.jpg` (Pillow), and the content folder is

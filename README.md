@@ -303,8 +303,9 @@ for the counts.** Files on disk are derived output, never state.
 - For a profile with a `scheduled_posting.platforms.youtube` overlay (`vp_brand`,
   `vp_root`, `channel_id`, `content_root`, `publish_time`, `tz`, `per_day`,
   `quota`, and optionally `item_prefix`, `video_suffix` (a string, or a list of
-  suffixes tried in order), `metadata_format` for a content folder not laid out
-  like Top Five's). It goes through the YouTube Data API, not Buffer
+  suffixes tried in order), `metadata_format` (a string, or a list tried in order) for a content folder not laid out
+  like Top Five's). `intake` and `schedule` refuse when `content_root` is missing
+  (Google Drive for desktop not running). It goes through the YouTube Data API, not Buffer
   (`linkedin_automation/youtube_channel.py`, docs/ARCHITECTURE.md §10.13).
 - Dashboard: Scheduled Posting shows a YouTube Shorts panel (queue, runway,
   folders that need attention, quota, log tail) with "Check for new videos"
