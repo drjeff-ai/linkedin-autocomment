@@ -145,7 +145,7 @@ class YouTubeConfig:
     item_prefix: str = DEFAULT_ITEM_PREFIX
     #: One suffix, or a tuple tried in order (the first file that matches wins).
     video_suffix: object = DEFAULT_VIDEO_SUFFIX
-    metadata_format: str = METADATA_SHORTS_SECTION
+    metadata_format: object = METADATA_SHORTS_SECTION
 
 
 def _positive_int(value, where):
@@ -236,9 +236,14 @@ def _layout(raw, where):
     elif not _one_ok(suffix):
         raise YouTubeRefused(bad)
     fmt = raw.get("metadata_format", METADATA_SHORTS_SECTION)
-    if fmt not in METADATA_FORMATS:
-        raise YouTubeRefused("%s.metadata_format must be one of %s, got %r"
-                             % (where, ", ".join(METADATA_FORMATS), fmt))
+    bad_fmt = ("%s.metadata_format must be one of %s (or a non-empty list of them), "
+               "got %r" % (where, ", ".join(METADATA_FORMATS), fmt))
+    if isinstance(fmt, list):
+        if not fmt or not all(isinstance(x, str) and x in METADATA_FORMATS for x in fmt):
+            raise YouTubeRefused(bad_fmt)
+        fmt = tuple(fmt)
+    elif not isinstance(fmt, str) or fmt not in METADATA_FORMATS:
+        raise YouTubeRefused(bad_fmt)
     return prefix, suffix, fmt
 
 
@@ -430,7 +435,17 @@ def parse_title_sections(text):
 
 def metadata_fields(text, metadata_format=METADATA_SHORTS_SECTION):
     """``(fields, None)`` or ``(None, reason)`` for a ``youtube.md``, read in
-    the configured format and held to :func:`shorts_fields`' limits."""
+    the configured format and held to :func:`shorts_fields`' limits.
+    ``metadata_format`` may be a list or tuple: the first layout that yields
+    fields wins, and when none does the reason names every layout tried."""
+    if not isinstance(metadata_format, str):
+        tried = []
+        for one in tuple(metadata_format):
+            fields, reason = metadata_fields(text, one)
+            if fields:
+                return fields, None
+            tried.append("%s: %s" % (one, reason))
+        return None, "no usable metadata layout (tried %s)" % "; ".join(tried)
     if metadata_format == METADATA_SHORTS_SECTION:
         return shorts_fields(parse_youtube_shorts(text))
     if metadata_format == METADATA_TITLE_SECTIONS:
@@ -976,6 +991,19 @@ def _state_lines(state, now):
 
 # ── command runner ──────────────────────────────────────────────────────────
 
+#: Commands that read the content folders. They refuse before any Google call
+#: when the root is gone (Google Drive for desktop not running).
+ROOT_COMMANDS = ("intake", "schedule")
+
+
+def content_root_problem(cfg):
+    """The refusal line when ``content_root`` is not a folder, else None."""
+    if os.path.isdir(cfg.content_root):
+        return None
+    return ("content_root %s is not available. Is Google Drive for desktop "
+            "running and signed in?" % cfg.content_root)
+
+
 def _run(profile, name, dry_run, out, body):
     """Config, the production gate, then ``body(cfg, summary)`` under the
     channel's publisher lock. Returns ``(exit_code, summary)``."""
@@ -1001,6 +1029,10 @@ def _run(profile, name, dry_run, out, body):
         return refuse(EXIT_REFUSED, str(exc))
     except pm.ProductionAccessRefused as exc:
         return refuse(EXIT_PRODUCTION_REFUSED, str(exc))
+    if name in ROOT_COMMANDS:
+        problem = content_root_problem(cfg)
+        if problem:
+            return refuse(EXIT_REFUSED, problem)
     try:
         with publisher_lock.channel_lock(state_path(profile), tag):
             return body(cfg, summary, tag, refuse)
@@ -1252,7 +1284,7 @@ def _upload_dated(profile, cfg, state, ledger, dated, max_uploads, now, api, out
                       "configured %s; nothing was uploaded" % (found, cfg.channel_id))
     for idx, item_id in enumerate(todo):
         rec = state["items"][item_id]
-        media = rec.get("media_path")
+        media = current_media_path(rec, cfg)
         problem = None
         if not media or not os.path.isfile(media):
             problem = "media file missing: %s" % media
@@ -1321,11 +1353,37 @@ THUMB_DEFERRED = "deferred_quota"
 THUMB_OUTCOMES = (THUMB_SET, THUMB_NONE, THUMB_FAILED, THUMB_DEFERRED)
 
 
+def current_item_folder(rec, cfg):
+    """The item's folder under the *current* ``content_root`` (or its
+    ``_posted/``) when one of the same name exists, else the stored
+    ``source_folder``. Items queued from an old root upload from the new one."""
+    stored = rec.get("source_folder")
+    name = os.path.basename(os.path.normpath(stored)) if stored else rec.get("id")
+    if name:
+        for cand in (os.path.join(cfg.content_root, name),
+                     os.path.join(cfg.content_root, "_posted", name)):
+            if os.path.isdir(cand):
+                return cand
+    return stored
+
+
+def current_media_path(rec, cfg):
+    """The mp4 to upload: the current root's folder first, then the stored
+    ``media_path``."""
+    folder = current_item_folder(rec, cfg)
+    stored = rec.get("source_folder")
+    if folder and (not stored or os.path.normpath(folder) != os.path.normpath(stored)):
+        mp4, _reason = find_vertical_mp4(folder, cfg.video_suffix)
+        if mp4:
+            return mp4
+    return rec.get("media_path")
+
+
 def poster_path(rec, cfg):
     """The item's poster, or None. Exactly ``<item folder>/<folder name>``
     plus :data:`POSTER_SUFFIX`, with no other name and no fallback. The item
     folder must sit under the configured content root."""
-    folder = rec.get("source_folder")
+    folder = current_item_folder(rec, cfg)
     if not folder:
         return None
     folder = os.path.normpath(folder)
