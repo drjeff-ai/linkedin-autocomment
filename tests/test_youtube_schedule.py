@@ -131,7 +131,7 @@ def _inside_gap(env):
 
 def _over_cap(env):
     seed()
-    ledger_with(*_today(3), ramp_started_at=yt.utc_z(NOW - timedelta(hours=3)))
+    ledger_with(*_today(10), ramp_started_at=yt.utc_z(NOW - timedelta(hours=3)))
 
 
 @pytest.mark.parametrize("setup", [_no_approved, _outside_window, _inside_gap, _over_cap],
@@ -170,11 +170,11 @@ def statuses():
 def test_morning_finds_then_drafts_up_to_the_cap_and_5_replies(env):
     code, summary, _api = morning(env)
     assert code == ye.EXIT_OK
-    assert summary["limits"] == {ye.KIND_VIDEO: 3, ye.KIND_REPLY: 5}
+    assert summary["limits"] == {ye.KIND_VIDEO: 12, ye.KIND_REPLY: 5}
     assert summary["find"]["videos"] == ["vidNEW1", "vidNEW2"]
     assert sorted(summary["draft"]["drafted"]) == ["cmtVIEWER", "vidNEW1", "vidNEW2"]
-    assert ("youtube-morning topfive: ramp day 1, cap 3; 0 video draft(s) waiting -> "
-            "draft up to 3; 0 reply draft(s) waiting of 5 -> draft up to 5") in env["lines"]
+    assert ("youtube-morning topfive: cap 10; 0 video draft(s) waiting of 12 -> "
+            "draft up to 12; 0 reply draft(s) waiting of 5 -> draft up to 5") in env["lines"]
 
 
 def test_morning_counts_waiting_drafts_approved_or_not(env):
@@ -184,14 +184,13 @@ def test_morning_counts_waiting_drafts_approved_or_not(env):
     _c, summary, _api = morning(env)
     assert summary["counts"]["waiting_videos"] == 2
     assert summary["counts"]["waiting_replies"] == 1
-    assert summary["limits"] == {ye.KIND_VIDEO: 1, ye.KIND_REPLY: 4}
+    assert summary["limits"] == {ye.KIND_VIDEO: 10, ye.KIND_REPLY: 4}
     drafted = summary["draft"]["drafted"]
-    assert len([k for k in drafted if k.startswith("vid")]) == 1
-    assert statuses()["vidNEW2"] == post_store.NEW   # the newer one waits
+    assert sorted(k for k in drafted if k.startswith("vid")) == ["vidNEW1", "vidNEW2"]
 
 
 def test_morning_floors_at_zero_when_more_are_waiting_than_the_cap(env):
-    for i in range(4):
+    for i in range(12):
         seed(key="vidW%d" % i, approve=False)
     _c, summary, _api = morning(env)
     assert summary["limits"][ye.KIND_VIDEO] == 0
@@ -199,10 +198,18 @@ def test_morning_floors_at_zero_when_more_are_waiting_than_the_cap(env):
     assert statuses()["vidNEW1"] == post_store.NEW
 
 
-def test_morning_uses_the_ramp_cap_of_the_day(env):
+def test_morning_target_is_12_on_any_day(env):
     ledger_with(ramp_started_at=yt.utc_z(NOW - timedelta(days=10)))
     _c, summary, _api = morning(env)
-    assert summary["counts"]["ramp_day"] == 11 and summary["limits"][ye.KIND_VIDEO] == 5
+    assert summary["counts"]["cap"] == 10 and summary["limits"][ye.KIND_VIDEO] == 12
+
+
+@pytest.mark.parametrize("waiting,expected", [(0, 12), (5, 7), (12, 0), (15, 0)])
+def test_morning_video_count_is_12_minus_waiting(env, waiting, expected):
+    for i in range(waiting):
+        seed(key="vidW%d" % i, approve=False)
+    _c, summary, _api = morning(env)
+    assert summary["limits"][ye.KIND_VIDEO] == expected
 
 
 def test_morning_never_approves_anything(env):

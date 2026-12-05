@@ -545,15 +545,15 @@ def test_the_window_is_8_to_21_pacific(env, when, allowed):
         assert (nxt.hour, nxt.minute) == (8, 0) and nxt > when
 
 
-def test_the_gap_is_random_25_to_90_minutes_and_refuses_inside_it(env):
+def test_the_gap_is_random_15_to_45_minutes_and_refuses_inside_it(env):
     seed("vidNEW1")
     engage(env)
     led = ye.load_ledger(PROFILE)
     gap = yt.parse_instant(led["next_allowed_at"]) - NOW
-    expected = timedelta(minutes=random.Random(7).uniform(25, 90))
+    expected = timedelta(minutes=random.Random(7).uniform(15, 45))
     # The ledger stores whole seconds.
     assert abs(gap - expected) < timedelta(seconds=1)
-    assert timedelta(minutes=25) <= gap <= timedelta(minutes=90)
+    assert timedelta(minutes=15) <= gap <= timedelta(minutes=45)
     seed("vidNEW2", creator=CREATOR_B)
     _c, summary, api = engage(env, now=NOW + gap - timedelta(seconds=1))
     assert inserted(api) == [] and summary["refusals"][0].startswith(ye.REFUSE_GAP)
@@ -565,20 +565,19 @@ def test_the_gap_is_random_25_to_90_minutes_and_refuses_inside_it(env):
 def test_draw_gap_stays_inside_its_bounds():
     rng = random.Random(1)
     gaps = [ye.draw_gap(rng) for _ in range(500)]
-    assert min(gaps) >= timedelta(minutes=25) and max(gaps) <= timedelta(minutes=90)
+    assert min(gaps) >= timedelta(minutes=15) and max(gaps) <= timedelta(minutes=45)
 
 
-@pytest.mark.parametrize("day,cap", [(1, 3), (7, 3), (8, 5), (14, 5), (15, 10),
-                                     (21, 10), (22, 20), (60, 20)])
-def test_the_ramp_counts_from_the_first_live_comment(env, day, cap):
+@pytest.mark.parametrize("day", [1, 8, 30])
+def test_the_video_cap_is_10_on_every_day(env, day):
     start = NOW - timedelta(days=day - 1)
     led = ledger_with(ramp_started_at=yt.utc_z(start))
-    assert ye.ramp_day(led, NOW) == day
-    assert ye.daily_cap(led, ye.KIND_VIDEO, NOW) == cap
+    assert ye.daily_cap(led, ye.KIND_VIDEO, NOW) == 10
 
 
-def test_before_any_comment_the_cap_is_3(env):
-    assert ye.daily_cap(ye.empty_ledger(), ye.KIND_VIDEO, NOW) == 3
+def test_before_any_comment_the_cap_is_10(env):
+    assert ye.daily_cap(ye.empty_ledger(), ye.KIND_VIDEO, NOW) == 10
+    assert ye.daily_cap(ye.empty_ledger(), ye.KIND_REPLY, NOW) == 20
 
 
 def _today(n, kind=ye.KIND_VIDEO):
@@ -586,26 +585,26 @@ def _today(n, kind=ye.KIND_VIDEO):
                  key="k%s%d" % (kind, i), video_id="v%s%d" % (kind, i)) for i in range(n)]
 
 
-def test_the_daily_cap_refuses_the_fourth_on_day_one(env):
+def test_the_daily_cap_refuses_the_eleventh(env):
     seed()
-    ledger_with(*_today(3), ramp_started_at=yt.utc_z(NOW - timedelta(hours=3)))
+    ledger_with(*_today(10), ramp_started_at=yt.utc_z(NOW - timedelta(hours=3)))
     _c, summary, api = engage(env)
     assert inserted(api) == []
-    assert any(ye.REFUSE_CAP + ": 3 of 3" in r for r in summary["refusals"])
+    assert any(ye.REFUSE_CAP + ": 10 of 10" in r for r in summary["refusals"])
     nxt = yt.parse_instant(summary["next_allowed"]).astimezone(PT)
     assert (nxt.date().isoformat(), nxt.hour) == ("2026-11-24", 8)
 
 
-def test_two_today_on_day_one_still_allows_a_third(env):
+def test_nine_today_still_allows_a_tenth(env):
     seed()
-    ledger_with(*_today(2), ramp_started_at=yt.utc_z(NOW - timedelta(hours=3)))
+    ledger_with(*_today(9), ramp_started_at=yt.utc_z(NOW - timedelta(hours=3)))
     _c, _s, api = engage(env)
     assert inserted(api) == ["commentThreads.insert"]
 
 
 def test_replies_have_their_own_cap_of_20(env):
     seed("cmtVIEWER", kind=ye.KIND_REPLY)
-    ledger_with(*_today(3), ramp_started_at=yt.utc_z(NOW - timedelta(hours=3)))
+    ledger_with(*_today(10), ramp_started_at=yt.utc_z(NOW - timedelta(hours=3)))
     _c, _s, api = engage(env)
     assert inserted(api) == ["comments.insert"]  # the video cap does not block replies
     seed("cmtVIEWER2", kind=ye.KIND_REPLY)
@@ -624,9 +623,9 @@ def test_a_reply_does_not_start_the_ramp(env):
     assert ye.load_ledger(PROFILE)["ramp_started_at"] == yt.utc_z(NOW + timedelta(hours=2))
 
 
-@pytest.mark.parametrize("ago,allowed", [(timedelta(days=2, hours=23), False),
-                                         (timedelta(days=3), True)])
-def test_one_comment_per_creator_per_3_days(env, ago, allowed):
+@pytest.mark.parametrize("ago,allowed", [(timedelta(hours=23), False),
+                                         (timedelta(hours=25), True)])
+def test_one_comment_per_creator_per_day(env, ago, allowed):
     seed(creator=CREATOR_A)
     ledger_with(live(NOW - ago, creator=CREATOR_A, key="earlier", video_id="earlierVID"))
     _c, summary, api = engage(env)
