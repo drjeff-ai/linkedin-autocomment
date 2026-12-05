@@ -358,9 +358,9 @@ for the counts.** Files on disk are derived output, never state.
   `youtube-draft [--limit N]` drafts them for review (`--redraft KEY [KEY...]` rewrites waiting, unapproved drafts in the current register). Approve each in the
   Review panel's YouTube tab.
 - `youtube-engage --profile <p> [--dry-run]`, or the tab's Post button, posts at
-  most one approved comment, within the pacing rules (a 3-5-10-20 a day ramp,
-  20 replies a day, 08:00-21:00 Pacific, a 25-90 minute gap, one per creator per
-  3 days), or says when the next one is allowed.
+  most one approved comment, within the pacing rules (10 a day on others' videos,
+  20 replies a day, 08:00-21:00 Pacific, a 15-45 minute gap, one per creator per
+  day), or says when the next one is allowed.
 - On a schedule (Y2-S): `youtube-morning --profile <p> [--dry-run]` runs find,
   then drafts up to today's cap minus the drafts already waiting (and up to 5
   replies). `--scheduled` on `youtube-morning` or `youtube-engage` refuses

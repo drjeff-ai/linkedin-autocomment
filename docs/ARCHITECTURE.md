@@ -1898,7 +1898,7 @@ with exit 2, before the lock and any file or network, unless
 `engagement.auto_run` is `true`: `scheduled runs are off for P
 (engagement.auto_run is not true)`. Without the flag nothing changes.
 `youtube-morning` (`morning`) runs `find`, then `draft` with per-kind limits
-(`morning_limits`): video comments up to today's ramp cap, replies up to
+(`morning_limits`): video comments up to `MORNING_VIDEO_DRAFTS` (12, the cap plus 2), replies up to
 `MORNING_REPLY_DRAFTS` (5), each minus the drafts of that kind already
 waiting (GENERATED, approved or not), floored at 0. It prints one line with
 those counts. A refusal or error in find is printed and draft still runs; the
@@ -2018,7 +2018,7 @@ engagement adapter, §12):
 is resolved first: that record is closed `TRASH(youtube_ambiguous)` and counted
 live, never retried. Then: `split_approved` over the GENERATED drafts (none
 approved: `0 posted: N not approved`); the window and the gap; per draft,
-oldest approval first, the daily cap for its kind, one per creator per 3 days
+oldest approval first, the daily cap for its kind, one per creator per day
 and one per item; the no-promotion validator, whose refusal withdraws the
 approval (`reviewed_at` and `approved_hash` cleared, text kept) so the draft is
 back in review. The first draft through is the one. Live: a quota pre-check for
@@ -2043,18 +2043,18 @@ quota error created nothing: the draft stays GENERATED and approved. A 404 on
 dedupe closes the record UNAVAILABLE; `commentsDisabled` closes it
 `TRASH(youtube_comments_disabled)`; any other read error stops the run with the
 draft untouched. Every live or ambiguous comment sets `next_allowed_at` to now
-plus the random gap and, for others' content, starts the ramp if it has not
-started.
+plus the random gap and, for others' content, records `ramp_started_at` if it
+has not been set (kept as data; DEC-086 retired the ramp).
 
-**DEC-061 pins** (`youtube_engage.py` constants, each refusal naming itself):
+**DEC-061 pins, as changed by DEC-086** (`youtube_engage.py` constants, each refusal naming itself):
 
 | Pin | Code | Refusal |
 |---|---|---|
-| Ramp on others' videos: days 1-7 3/day, 8-14 5, 15-21 10, then 20; day 1 is the Pacific date of the first live comment on others' content | `RAMP`, `RAMP_MAX`, `ramp_day`, `cap_refusal` | `daily_cap: N of C ... (ramp day D)` |
+| Others' videos: a flat 10/day from day 1 (no ramp) | `VIDEO_DAILY_CAP`, `daily_cap`, `cap_refusal` | `daily_cap: N of 10 comments on others' videos today` |
 | Replies on our own videos: 20/day, counted separately | `REPLY_DAILY_CAP` | `reply_daily_cap: N of 20` |
 | 08:00-21:00 Pacific | `WINDOW_START`, `WINDOW_END`, `window_refusal` | `outside_window` |
-| Random 25-90 minute gap after any comment | `GAP_MINUTES`, `draw_gap`, `gap_refusal` | `gap: ... runs to <time>` |
-| One comment per creator (the video's channel) per 3 days | `CREATOR_COOLDOWN`, `creator_refusal` | `creator_3_days` |
+| Random 15-45 minute gap after any comment | `GAP_MINUTES`, `draw_gap`, `gap_refusal` | `gap: ... runs to <time>` |
+| One comment per creator (the video's channel) per day | `CREATOR_COOLDOWN`, `creator_refusal` | `creator_1_day` |
 | One comment per item (video, or viewer comment) | `item_refusal`, the store, YouTube dedupe | `already_commented_on_item` |
 | No promotion: links, @-mentions, hashtags, "subscrib", our channel's name and handle, the register's banned openers | `promotion_refusals` | `promotion: <what>`, back to review |
 
@@ -2103,7 +2103,7 @@ that fails on any use, no quota or paid-call line, and no ledger written, and
 proceeding when true; no approved draft, outside the window, inside the gap
 and over the cap each posting nothing with no Google use, and the stand-in
 failing a run that would post; morning's limits (waiting approved or not, the
-floor at 0, the ramp day), never approving, both refusals printed without
+floor at 0, the 12 target), never approving, both refusals printed without
 force-ssl, draft after a find error, the dry run; the CLI routing,
 `--scheduled` refused on other commands, the log file getting each line once;
 and the task script parsed (both commands, triggers, repetition, limits,
@@ -2313,7 +2313,7 @@ live gate, `engage_one` with a fresh store read last, then the store outcome.
 
 **Not here yet (E4).** No live call has been made. No CLI or dashboard
 button posts, no scheduler job exists, nothing is enabled. DEC-061's pacing
-pins (ramp, window, gap, one per creator per 3 days) are not applied to
+pins (cap, window, gap, one per creator per day) are not applied to
 Instagram; they belong with E4's run path.
 
 *Verification anchor (12.1): 2026-11-22, branch `e3-instagram`;

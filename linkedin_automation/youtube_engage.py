@@ -67,19 +67,18 @@ KIND_REPLY = "reply"    # a reply under a viewer's comment on our own video
 
 # ── DEC-061 pins ────────────────────────────────────────────────────────────
 
-#: Others' content, a day, counted from the first live comment on others'
-#: content: ``(last day of the step, cap)``. After the last step, RAMP_MAX.
-RAMP = ((7, 3), (14, 5), (21, 10))
-RAMP_MAX = 20
+#: Others' content, a day, flat from day 1 (DEC-086 retired the DEC-061 ramp;
+#: the ledger still records ``ramp_started_at``, unused for pacing).
+VIDEO_DAILY_CAP = 10
 #: Replies on our own videos, a day, separately.
 REPLY_DAILY_CAP = 20
 #: Comments only in [08:00, 21:00) Pacific.
 WINDOW_START = time(8, 0)
 WINDOW_END = time(21, 0)
 #: A random gap between two comments, of either kind, in minutes.
-GAP_MINUTES = (25, 90)
+GAP_MINUTES = (15, 45)
 #: At most one comment per creator (the video's channel) in this time.
-CREATOR_COOLDOWN = timedelta(days=3)
+CREATOR_COOLDOWN = timedelta(days=1)
 
 #: Find: videos and threads younger than this.
 LOOKBACK = timedelta(days=7)
@@ -89,6 +88,8 @@ PLAYLIST_MAX_PAGES = 2
 DEDUPE_MAX_PAGES = 3
 #: Morning: replies on our own videos drafted ahead, minus those waiting (Y2-S).
 MORNING_REPLY_DRAFTS = 5
+#: Morning: video drafts waiting, the cap plus 2 spare (some get trashed).
+MORNING_VIDEO_DRAFTS = VIDEO_DAILY_CAP + 2
 
 #: Draft: top comments given to the generator as context.
 TOP_COMMENTS = 20
@@ -118,7 +119,7 @@ REFUSE_WINDOW = "outside_window"
 REFUSE_GAP = "gap"
 REFUSE_CAP = "daily_cap"
 REFUSE_REPLY_CAP = "reply_daily_cap"
-REFUSE_CREATOR = "creator_3_days"
+REFUSE_CREATOR = "creator_1_day"
 REFUSE_ITEM = "already_commented_on_item"
 REFUSE_PROMOTION = "promotion"
 REFUSE_ATTEMPT = "unresolved_attempt"
@@ -315,23 +316,10 @@ def _pt_at(day, t):
 
 # ── pacing (DEC-061) ────────────────────────────────────────────────────────
 
-def ramp_day(ledger, now):
-    """Day 1 is the Pacific date of the first live comment on others' content
-    (or today, before there is one)."""
-    start = _parse(ledger.get("ramp_started_at"))
-    if start is None:
-        return 1
-    return (_pt(now).date() - _pt(start).date()).days + 1
-
-
 def daily_cap(ledger, kind, now):
     if kind == KIND_REPLY:
         return REPLY_DAILY_CAP
-    day = ramp_day(ledger, now)
-    for last_day, cap in RAMP:
-        if day <= last_day:
-            return cap
-    return RAMP_MAX
+    return VIDEO_DAILY_CAP
 
 
 def _live(ledger):
@@ -379,12 +367,12 @@ def cap_refusal(ledger, kind, now):
     if kind == KIND_REPLY:
         return ("%s: %d of %d replies on our own videos today"
                 % (REFUSE_REPLY_CAP, used, cap), nxt)
-    return ("%s: %d of %d comments on others' videos today (ramp day %d)"
-            % (REFUSE_CAP, used, cap, ramp_day(ledger, now)), nxt)
+    return ("%s: %d of %d comments on others' videos today"
+            % (REFUSE_CAP, used, cap), nxt)
 
 
 def creator_refusal(ledger, creator, now):
-    """One comment per creator per 3 days, on others' content."""
+    """One comment per creator per day, on others' content."""
     if not creator:
         return None
     last = None
@@ -840,7 +828,7 @@ def find(profile, dry_run=False, now=None, api=None, out=print):
                             skip("already known")
                             continue
                         # The creator is the watch-list channel whose
-                        # uploads these are (one comment per creator per 3 days).
+                        # uploads these are (one comment per creator per day).
                         v["channel_id"] = e["channel_id"]
                         rec = _video_record(v, now)
                         store.posts[rec["key"]] = rec
@@ -1348,9 +1336,9 @@ class YouTubeAdapter(engagement_adapter.EngagementAdapter):
 
 def pacing_status(ledger, now):
     """A plain line: what today allows."""
-    return ("ramp day %d: %d of %d on others' videos, %d of %d replies today; "
+    return ("%d of %d on others' videos, %d of %d replies today; "
             "next allowed %s" % (
-                ramp_day(ledger, now), used_today(ledger, KIND_VIDEO, now),
+                used_today(ledger, KIND_VIDEO, now),
                 daily_cap(ledger, KIND_VIDEO, now), used_today(ledger, KIND_REPLY, now),
                 REPLY_DAILY_CAP, _pt_label(next_allowed(ledger, now))))
 
@@ -1632,14 +1620,14 @@ def waiting_drafts(store):
 
 
 def morning_limits(ledger, store, now):
-    """``({kind: n}, counts)``: draft up to today's ramp cap of video comments
+    """``({kind: n}, counts)``: draft up to ``MORNING_VIDEO_DRAFTS`` video comments
     and ``MORNING_REPLY_DRAFTS`` replies, minus the drafts already waiting,
     floored at 0."""
     waiting = waiting_drafts(store)
     cap = daily_cap(ledger, KIND_VIDEO, now)
-    limits = {KIND_VIDEO: max(0, cap - waiting[KIND_VIDEO]),
+    limits = {KIND_VIDEO: max(0, MORNING_VIDEO_DRAFTS - waiting[KIND_VIDEO]),
               KIND_REPLY: max(0, MORNING_REPLY_DRAFTS - waiting[KIND_REPLY])}
-    counts = {"ramp_day": ramp_day(ledger, now), "cap": cap,
+    counts = {"cap": cap, "video_target": MORNING_VIDEO_DRAFTS,
               "waiting_videos": waiting[KIND_VIDEO], "waiting_replies": waiting[KIND_REPLY],
               "reply_target": MORNING_REPLY_DRAFTS}
     return limits, counts
@@ -1680,9 +1668,9 @@ def morning(profile, dry_run=False, now=None, api=None, make_generator=None,
         code, _s = refuse(str(exc))
         return min((find_code, code), key=_EXIT_RANK.index), summary
     summary.update(limits=limits, counts=counts)
-    out("%s: ramp day %d, cap %d; %d video draft(s) waiting -> draft up to %d; "
+    out("%s: cap %d; %d video draft(s) waiting of %d -> draft up to %d; "
         "%d reply draft(s) waiting of %d -> draft up to %d"
-        % (tag, counts["ramp_day"], counts["cap"], counts["waiting_videos"],
+        % (tag, counts["cap"], counts["waiting_videos"], counts["video_target"],
            limits[KIND_VIDEO], counts["waiting_replies"], counts["reply_target"],
            limits[KIND_REPLY]))
     draft_code, summary["draft"] = draft(profile, dry_run=dry_run, now=now, api=api,
@@ -1721,7 +1709,7 @@ def status_view(profile, now=None):
         counts[key] = counts.get(key, 0) + 1
     view.update(pacing=pacing_status(ledger, now),
                 next_allowed=yt.utc_z(next_allowed(ledger, now)),
-                outcomes=counts, ramp_day=ramp_day(ledger, now),
+                outcomes=counts,
                 cap_today=daily_cap(ledger, KIND_VIDEO, now),
                 used_today=used_today(ledger, KIND_VIDEO, now),
                 replies_today=used_today(ledger, KIND_REPLY, now),

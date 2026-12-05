@@ -134,7 +134,7 @@ def test_the_post_button_with_nothing_approved_says_so(client):
 
 def test_the_status_route_reads_local_files_only(client):
     data = client.get("/api/youtube/%s/status" % PROFILE).get_json()
-    assert data["configured"] and data["cap_today"] == 3 and data["reply_cap"] == 20
+    assert data["configured"] and data["cap_today"] == 10 and data["reply_cap"] == 20
     assert client.api.calls == []
     assert json.dumps(data)  # serialisable
 
