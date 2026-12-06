@@ -1629,10 +1629,12 @@ upload. A token that records no scopes (teratomahouse's) is built with
 
 **Missing root (R7).** `intake` and `schedule` refuse before any Google call when `content_root` is not a folder: `content_root <path> is not available. Is Google Drive for desktop running and signed in?` The publishing view shows that line as its intake note.
 
+**Engage reserve (R9, DEC-088).** `schedule` (and its dry run) stops before an upload when today's used units plus `upload_units` plus `thumbnail_units` would exceed `daily_limit - engage_reserve`: `quota: N of L used; next upload would leave under the R kept for comments; stopping`. `0` disables it. Comment, find, draft and discovery checks (`quota_refusal` in `youtube_engage`) ignore it. The publishing view's `uploads_left` counts against `daily_limit - engage_reserve`.
+
 **Config.** `scheduled_posting.platforms.youtube` of a profile:
 `vp_brand`, `vp_root`, `channel_id`, `content_root`, `publish_time`, `tz`,
 `per_day`, optional `quota {daily_limit, upload_units, comment_units,
-thumbnail_units}` (10,000 / 1,600 / 50 / 50 by default) and `category_id` (27). Unknown keys are refused. The
+thumbnail_units, engage_reserve}` (10,000 / 1,600 / 50 / 50 / 1,500 by default) and `category_id` (27). Unknown keys are refused. The
 profile must be registered. `topfive` is publishing-only, automations off.
 Three optional layout keys (V3) say how the profile's content folder is laid
 out; each default is the topfive layout:

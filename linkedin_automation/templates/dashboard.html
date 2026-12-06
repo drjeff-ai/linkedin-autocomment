@@ -3923,7 +3923,7 @@ function ytpPaint(d) {
   hdr.style.fontWeight = red ? '600' : '';
   const q = d.quota || {};
   document.getElementById('ytpQuota').textContent =
-    `Quota today: ${q.used} of ${q.limit} used; room for about ${q.uploads_left} more upload(s).` +
+    `Quota today: ${q.used} of ${q.limit} used (${q.engage_reserve || 0} kept for comments); room for about ${q.uploads_left} more upload(s).` +
     ((c.failed || c.attempting) ? ` ${(c.failed || 0) + (c.attempting || 0)} item(s) failed or unresolved.` : '');
   const box = document.getElementById('ytpAttention');
   const lines = [];

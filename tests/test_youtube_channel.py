@@ -226,7 +226,8 @@ def overlay(env, **over):
     o = {"vp_brand": "aws", "vp_root": env["vp_root"], "channel_id": CHANNEL_ID,
          "content_root": env["content_root"], "publish_time": "12:00",
          "tz": "America/Los_Angeles", "per_day": 1,
-         "quota": {"daily_limit": 10000, "upload_units": 1600, "comment_units": 50}}
+         "quota": {"daily_limit": 10000, "upload_units": 1600, "comment_units": 50,
+                   "engage_reserve": 0}}
     o.update(over)
     return o
 
@@ -1210,3 +1211,92 @@ def test_the_cli_routes_each_youtube_command(env, monkeypatch, capsys):
                     ("intake", PROFILE, {"dry_run": False}),
                     ("import_history", PROFILE, {"dry_run": True}),
                     ("cutover", PROFILE, {"dry_run": True})]
+
+
+# ── engage reserve (R9, DEC-088) ────────────────────────────────────────────
+
+def _reserve(env, units=1500, used=0):
+    env["cfg"]["scheduled_posting"]["platforms"]["youtube"]["quota"]["engage_reserve"] = units
+    if used:
+        yt.charge(PROFILE, yt.load_quota(PROFILE), NOW, used, "seed")
+
+
+def test_the_reserve_defaults_to_1500_and_zero_is_allowed(env):
+    env["cfg"]["scheduled_posting"]["platforms"]["youtube"]["quota"].pop("engage_reserve")
+    assert yt.youtube_config(PROFILE).engage_reserve == 1500
+    _reserve(env, 0)
+    assert yt.youtube_config(PROFILE).engage_reserve == 0
+
+
+@pytest.mark.parametrize("bad", [-1, 1.5, "1500", True, None])
+def test_a_bad_reserve_is_refused(env, bad):
+    _reserve(env, bad)
+    with pytest.raises(yt.YouTubeRefused, match="engage_reserve must be a whole number >= 0"):
+        yt.youtube_config(PROFILE)
+
+
+def test_the_stop_fires_just_over_and_not_just_under_the_boundary(env):
+    ready(env)
+    # Allowed while used + 1 (channel check) + 1600 + 50 <= 10000 - 1500.
+    _reserve(env, 1500, used=6849)
+    api = FakeApi()
+    code, s = yt.schedule(PROFILE, max_uploads=1, now=NOW, api=api, out=env["out"])
+    assert code == 0 and api.calls.count("upload") == 1
+    # Now 6849 + 1 + 1600 used: the next upload would leave under the reserve.
+    code, s = yt.schedule(PROFILE, max_uploads=1, now=NOW, api=FakeApi(), out=env["out"])
+    assert code == yt.EXIT_REFUSED
+    assert "kept for comments" in s["refused"] and "1500" in s["refused"]
+
+
+def test_one_unit_over_the_boundary_stops_before_any_google_call(env):
+    ready(env)
+    _reserve(env, 1500, used=6850)
+    api = FakeApi()
+    code, s = yt.schedule(PROFILE, now=NOW, api=api, out=env["out"])
+    assert code == yt.EXIT_REFUSED and api.calls == []
+    assert s["refused"] == ("quota: 6850 of 10000 used; next upload would leave under "
+                            "the 1500 kept for comments; stopping; nothing was uploaded")
+
+
+def test_the_loop_stops_mid_run_and_names_the_reserve(env):
+    ready(env)
+    _reserve(env, 1500)
+    api = FakeApi()
+    code, s = yt.schedule(PROFILE, now=NOW, api=api, out=env["out"])
+    # 1 + 1650 per upload against 8500: five fit, the sixth would not.
+    assert api.calls.count("upload") == 5
+    assert s["stopped"]["quota"] is True and "kept for comments" in s["stopped"]["error"]
+    left = 10000 - yt.quota_used(yt.load_quota(PROFILE), "2026-11-22")
+    assert left >= 1500
+
+
+def test_reserve_zero_behaves_as_before(env):
+    ready(env)
+    _reserve(env, 0)
+    api = FakeApi()
+    yt.schedule(PROFILE, now=NOW, api=api, out=env["out"])
+    assert api.calls.count("upload") == 6          # 1 + 6 * 1600 <= 10000
+
+
+def test_a_dry_run_shows_the_reserve_stop(env):
+    ready(env)
+    _reserve(env, 1500, used=6850)
+    code, s = yt.schedule(PROFILE, dry_run=True, now=NOW, api=FakeApi(), out=env["out"])
+    assert code == 0 and s["would_upload"] == []
+    assert any("kept for comments" in x and "stopping" in x for x in env["lines"])
+
+def test_a_dry_run_plans_five_uploads_under_the_reserve(env):
+    ready(env)
+    _reserve(env, 1500)
+    code, s = yt.schedule(PROFILE, dry_run=True, now=NOW, api=FakeApi(), out=env["out"])
+    assert len(s["would_upload"]) == 5
+    assert sum("WOULD UPLOAD" in x for x in env["lines"]) == 5
+    assert any("kept for comments" in x for x in env["lines"])
+
+
+def test_an_engage_quota_check_ignores_the_reserve(env):
+    _reserve(env, 1500, used=9000)
+    cfg = yt.youtube_config(PROFILE)
+    ledger = yt.load_quota(PROFILE)
+    assert yt.quota_refusal(ledger, "2026-11-22", cfg.comment_units, cfg.daily_limit) is None
+    assert yt.reserve_refusal(ledger, "2026-11-22", cfg) is not None

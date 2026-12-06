@@ -418,3 +418,18 @@ def test_json_is_serialisable_for_a_failed_upload(env, client, monkeypatch):
     assert data["stopped"]["error"] and len(data["uploaded"]) == 1
     view = client.get(url()).get_json()
     assert view["counts"]["failed"] + view["counts"]["attempting"] >= 0
+
+
+def test_view_counts_uploads_left_against_the_reserve(env):
+    ready(env)
+    env["cfg"]["scheduled_posting"]["platforms"]["youtube"]["quota"]["engage_reserve"] = 1500
+    q = yt.publishing_view(PROFILE, now=NOW)["quota"]
+    assert q["engage_reserve"] == 1500
+    # (10000 - 1500 - 1) // (1600 + 50) == 5
+    assert q["uploads_left"] == 5
+    env["cfg"]["scheduled_posting"]["platforms"]["youtube"]["quota"]["engage_reserve"] = 0
+    q = yt.publishing_view(PROFILE, now=NOW)["quota"]
+    assert q["engage_reserve"] == 0 and q["uploads_left"] == (10000 - 1) // 1650
+    assert "kept for comments" in open(
+        os.path.join("linkedin_automation", "templates", "dashboard.html"),
+        encoding="utf-8").read()
