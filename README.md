@@ -353,7 +353,14 @@ for the counts.** Files on disk are derived output, never state.
 - `youtube-discover --profile <p> --query "<q>" [--dry-run]` suggests channels
   (100 quota units) and adds nothing. `youtube-watch --profile <p>
   [--add <channel id> [--title T] | --remove <channel id>]` shows or edits the
-  watch list; the dashboard's Review panel, YouTube tab, does the same.
+  watch list (a removed channel is never re-added by growth); the dashboard's
+  Review panel, YouTube tab, does the same and shows each channel's tier
+  (collab is 5,000 to 15,000 subscribers).
+- `youtube-grow --profile <p> [--dry-run] [--max-units N]` (R10) adds channels
+  to the watch list toward `engagement.watch_target` (default 150, at most 200)
+  from `engagement.discover_queries`, at most 320 quota units a run;
+  `youtube-morning` runs it first. `find` then reads the 40 channels read
+  longest ago each morning.
 - `youtube-find` lands recent videos and unanswered viewer comments as NEW;
   `youtube-draft [--limit N]` drafts them for review (`--redraft KEY [KEY...]` rewrites waiting, unapproved drafts in the current register). Approve each in the
   Review panel's YouTube tab.
@@ -361,9 +368,10 @@ for the counts.** Files on disk are derived output, never state.
   most one approved comment, within the pacing rules (10 a day on others' videos,
   20 replies a day, 08:00-21:00 Pacific, a 15-45 minute gap, one per creator per
   day), or says when the next one is allowed.
-- On a schedule (Y2-S): `youtube-morning --profile <p> [--dry-run]` runs find,
-  then drafts up to today's cap minus the drafts already waiting (and up to 5
-  replies). `--scheduled` on `youtube-morning` or `youtube-engage` refuses
+- On a schedule (Y2-S): `youtube-morning --profile <p> [--dry-run]` runs growth,
+  then find, then drafts up to 12 videos (one per creator) minus the drafts
+  still waiting for approval (approved ones do not count), and up to 5
+  replies. `--scheduled` on `youtube-morning` or `youtube-engage` refuses
   unless `engagement.auto_run` is `true` for that profile.
   `tools/setup_youtube_engage_tasks.ps1 -Profile <p> [-Remove]` registers two
   Windows tasks: morning at 07:30 and engage every 15 minutes from 08:00 to

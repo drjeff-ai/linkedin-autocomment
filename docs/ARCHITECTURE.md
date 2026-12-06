@@ -1899,12 +1899,68 @@ data\logs\youtube-engage.log`, uv by full path, the current user logged on,
 with exit 2, before the lock and any file or network, unless
 `engagement.auto_run` is `true`: `scheduled runs are off for P
 (engagement.auto_run is not true)`. Without the flag nothing changes.
-`youtube-morning` (`morning`) runs `find`, then `draft` with per-kind limits
-(`morning_limits`): video comments up to `MORNING_VIDEO_DRAFTS` (12, the cap plus 2), replies up to
-`MORNING_REPLY_DRAFTS` (5), each minus the drafts of that kind already
-waiting (GENERATED, approved or not), floored at 0. It prints one line with
-those counts. A refusal or error in find is printed and draft still runs; the
-exit is the most serious of the two. An engage run that posts nothing makes no
+`youtube-morning` (`morning`) runs `grow_watch_list`, then `find`, then `draft`
+with per-kind limits (`morning_limits`): video comments up to
+`MORNING_VIDEO_DRAFTS` (12, the cap plus 2), replies up to `MORNING_REPLY_DRAFTS`
+(5), each minus the drafts of that kind waiting **for approval** (GENERATED and
+not approved; since R10 an approved draft waiting to post is not counted, and
+the line says how many there are), floored at 0. It prints one line with those
+counts. Growth's error, refusal or exception is printed and find and draft
+still run; it never changes the exit, which is the most serious of find and
+draft. (Growth and find each take the channel lock in turn, as find and draft
+always have.)
+
+**Watch-list growth, tiers and rotation (R10, D-043, DEC-089).** Each profile's
+watch list grows on its own to `engagement.watch_target` (default 150, at
+most `WATCH_MAX` 200; a longer list refuses at config load). New optional
+`engagement` keys: `discover_queries` (the strategist's search phrases),
+`watch_target`, `removed_channels` (ids growth never re-adds; the dashboard's
+and CLI's remove append to it, and a manual add lifts it). Watch entries gain
+optional `tier`, `source` (`manual` or `growth:<query>`) and `last_upload_at`;
+an old entry without them loads, its tier computed by `entry_tier`. `tier_for`
+is `collab` for 5,000 to 15,000 subscribers inclusive, else `reach` (hidden is
+`reach`). `grow_watch_list` (`youtube-grow --profile P [--dry-run]
+[--max-units N]`) does nothing, and makes no call, when the list is at its
+target or there are no queries. Otherwise it runs at most 3 searches, taking
+queries in order from `growth.next_query` in the engage ledger (wrapping; it
+moves only after a search was made) and alternating, per query
+(`growth.uses`), `search.list type=channel` (relevance) with `type=video
+order=date` over the last 14 days (the mode that finds small channels), 50
+results each. `channels.list` (batches of 50, now with `part=status`, so
+`made_for_kids` is read) gives subscribers and the uploads playlist; one
+`playlistItems.list` per surviving candidate gives the newest upload. A channel
+is added only if it is not ours, listed or removed, has 1,000+ subscribers
+(hidden fails), uploaded in the last 14 days, and is not made for kids
+(unreported is not kids). While the list holds under 40 collab channels,
+collab candidates are tried first; a reach candidate is added only while reach
+channels number under `watch_target - 40`, and is rejected before its
+playlist call. The run's budget is 320 units (`--max-units` lowers it): before
+every call it checks the budget and the day's quota and stops cleanly, and
+every call is charged first through `_Google`, as `discover` does. Added
+channels are written to the profile config after each search (atomic), and
+their uploads playlists are cached in the ledger. One line per add, one
+summary line (`added N (collab C, reach R); list now M of T; collab K of 40;
+spent U units`).
+
+`find` reads only the `FIND_CHANNELS_PER_RUN` (40) channels with the oldest
+`last_read_at` in the ledger (never-read first; list order breaks ties), one
+playlist page each (`PLAYLIST_MAX_PAGES` is 1), and stamps each when read (a
+channel with no uploads playlist is stamped too, so it rotates). The reply scan
+on our own videos is every run. `_pick_new` (`pick_info` supplies its facts)
+takes at most one video per creator per run, skips a creator with a GENERATED
+video draft already waiting (approved or not), takes the creator's newest
+video, orders creators by our last live comment on them (never-commented
+first, then oldest), and puts at least `COLLAB_MIN_DRAFTS` (4) collab creators
+among the run's picks when that many have new videos. Replies stay oldest
+first. In `engage`, before the window and gap checks, `_sweep_stale` moves an
+approved video draft whose video was published over 7 days ago to TRASH with
+`REASON_STALE` (`youtube_stale`, not an auto reason, so sticky), logged with its
+title; unapproved stale drafts are left for Jeff, and a dry run only reports.
+The dashboard's YouTube status carries `watch_target`, `watch_collab`,
+`watch_reach`, `read_per_run` and each entry's `tier`; the page shows
+`Watch list: M of T channels (collab K, reach R); read 40 a morning`, each
+entry's tier, subscribers, source and last upload, a sort-by-tier toggle, and a
+remove confirmation that says the channel will not come back. An engage run that posts nothing makes no
 Google call and spends no unit: no approved draft returns before a `_Google`
 session exists, then the window and the gap, then the per-record caps, all
 from the clock and local files; only a chosen record reaches `_post_one`.
@@ -2097,6 +2153,20 @@ unchanged, still pins Top Five's register and LinkedIn and X.
 `tests/test_youtube_api.py` covers `my_channel_snippet`. Live, teratomahouse:
 `channels.list part=snippet mine=true` answered `UCB-uYMWucCp50Uq0dvuOOGA`,
 "Teratoma House", `@teratomahouse`; 6 of 14 candidates resolved and were added.*
+
+*Verification anchor (11, R10): 2026-12-06, branch `r10-youtube-watch-growth`;
+`tests/test_youtube_growth.py` covers the tier boundaries (4,999, 5,000,
+15,000, 15,001, hidden), old entries loading, every growth filter alone, the
+collab-first order and the reach ceiling, the target and `WATCH_MAX` stops, the
+unit budget stopping mid-run with the ledger summing to the spend, the day's
+quota stopping before any call, the query cursor wrapping and the mode
+alternating, a removed channel never re-added, morning continuing after a growth
+error and after a growth exception, rotation taking the oldest-read 40 and
+stamping them, one draft per creator, the creator order, the collab minimum
+with 0, 2 and 6 collab creators, the morning target ignoring approved drafts,
+and stale approved drafts trashed while a 6-day-old one posts. Mutating each of
+the reach ceiling, collab-first order, stale rule, budget check, collab minimum,
+removal check and rotation turns a test red.*
 
 *Verification anchor (11, Y2-S): 2026-11-27, branch `y2s-comment-schedule`;
 `tests/test_youtube_schedule.py` covers `auto_run` absent, false, true and six

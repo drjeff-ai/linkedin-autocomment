@@ -57,7 +57,11 @@ here ever approves a draft:
 
     youtube-discover  --profile P --query Q [--dry-run]   suggest channels; adds nothing
     youtube-watch     --profile P [--add ID [--title T] | --remove ID]
-                      show or edit the watch list
+                      show or edit the watch list (a removal is permanent:
+                      growth never re-adds the channel)
+    youtube-grow      --profile P [--dry-run] [--max-units N]   grow the watch
+                      list toward its target from the profile's discover_queries
+                      (R10, DEC-089); youtube-morning runs this first
     youtube-find      --profile P [--dry-run]   recent watch-list videos and
                       viewers' comments on our videos, as NEW
     youtube-draft     --profile P [--limit N] [--dry-run]   NEW -> GENERATED
@@ -65,8 +69,8 @@ here ever approves a draft:
                       rewrite waiting, unapproved drafts in the current register
     youtube-engage    --profile P [--dry-run] [--scheduled]   post one approved
                       comment if pacing allows, else say when the next is allowed
-    youtube-morning   --profile P [--dry-run] [--scheduled]   find, then draft up
-                      to today's cap minus the drafts already waiting
+    youtube-morning   --profile P [--dry-run] [--scheduled]   grow, find, then
+                      draft up to the target minus the unapproved drafts waiting
 
 On a schedule (Y2-S, DEC-076): the two Windows tasks from
 tools/setup_youtube_engage_tasks.ps1 run youtube-morning at 07:30 and
@@ -171,6 +175,9 @@ def _youtube_engage_command(ap, args, name, out=print):
         if not args.query:
             ap.error("youtube-discover needs --query")
         return ye.discover(args.profile, args.query, dry_run=args.dry_run, out=out)[0]
+    if name == "grow":
+        return ye.grow_watch_list(args.profile, dry_run=args.dry_run,
+                                  max_units=args.max_units, out=out)[0]
     if name == "find":
         return ye.find(args.profile, dry_run=args.dry_run, out=out)[0]
     if name == "draft":
@@ -199,8 +206,9 @@ def _youtube_engage_command(ap, args, name, out=print):
         return ye.EXIT_REFUSED
     for e in cfg.watch_list:
         subs = e.get("subscribers")
-        print("  %s  %-40s %s" % (e["channel_id"], (e.get("title") or "")[:40],
-                                  "-" if subs is None else "%s subscribers" % subs))
+        print("  %s  %-40s %-8s %s" % (
+            e["channel_id"], (e.get("title") or "")[:40], ye.entry_tier(e),
+            "-" if subs is None else "%s subscribers" % subs))
     print("youtube-watch %s: %d channel(s) on the watch list"
           % (args.profile, len(cfg.watch_list)))
     return ye.EXIT_OK
@@ -233,7 +241,8 @@ def main():
         "schedule", "comment", "status", "topup",
         "books", "add-book", "recheck-holds", "release-hold", "hold", "holds",
         "youtube-intake", "youtube-schedule", "youtube-status", "youtube-import",
-        "youtube-cutover", "youtube-thumbnails", "youtube-discover", "youtube-watch", "youtube-find",
+        "youtube-cutover", "youtube-thumbnails", "youtube-discover", "youtube-watch",
+        "youtube-grow", "youtube-find",
         "youtube-draft", "youtube-engage", "youtube-morning", "instagram-from-youtube"])
     ap.add_argument("--csv", help="the content calendar (schedule pass)")
     ap.add_argument("--channel-id",
@@ -287,6 +296,9 @@ def main():
     ap.add_argument("--redraft", nargs="+", default=None, metavar="KEY",
                     help="youtube-draft: rewrite these GENERATED, unapproved "
                          "drafts in the profile's current register")
+    ap.add_argument("--max-units", type=int, default=None, metavar="N",
+                    help="youtube-grow: spend at most N quota units (lowers the "
+                         "320 default)")
     ap.add_argument("--scheduled", action="store_true",
                     help="youtube-engage / youtube-morning: a run from a "
                          "Windows task; refuses unless engagement.auto_run is "
@@ -325,7 +337,9 @@ def main():
         if args.max_uploads is not None and args.max_uploads < 0:
             ap.error("--max-uploads must be >= 0")
         name = args.pass_name[len("youtube-"):]
-        if name in ("discover", "watch", "find", "draft", "engage", "morning"):
+        if args.max_units is not None and args.max_units < 0:
+            ap.error("--max-units must be >= 0")
+        if name in ("discover", "watch", "grow", "find", "draft", "engage", "morning"):
             return _youtube_engage_command(ap, args, name, out=out)
         if name == "schedule":
             code, _s = yt.schedule(args.profile, max_uploads=args.max_uploads,

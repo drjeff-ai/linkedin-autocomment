@@ -34,7 +34,7 @@ def test_found_returns_the_channel_and_sends_for_handle():
     service, http = _service((200, {"items": [_item()]}))
     got = youtube_api.channel_by_handle(service, "@somechannel")
     assert got == {"channel_id": CID, "title": "Some Channel", "subscribers": 12345,
-                   "uploads_playlist": "UU" + CID[2:]}
+                   "uploads_playlist": "UU" + CID[2:], "made_for_kids": None}
     (uri, method, _body, _headers), = http.request_sequence
     assert method == "GET"
     assert "/youtube/v3/channels?" in uri
@@ -88,7 +88,8 @@ def test_channels_info_still_parses_after_the_refactor():
     got = youtube_api.channels_info(service, [CID, "UC" + "b" * 22])
     assert got[CID]["subscribers"] == 12345
     assert got["UC" + "b" * 22] == {"title": "B", "subscribers": 7,
-                                    "uploads_playlist": "UU" + "b" * 22}
+                                    "uploads_playlist": "UU" + "b" * 22,
+                                    "made_for_kids": None}
 
 
 # ── my_channel_snippet (D-033 Y2-T) ─────────────────────────────────────────
@@ -113,3 +114,33 @@ def test_my_channel_snippet_needs_exactly_one_channel(items):
     service, _ = _service((200, {"items": items}))
     with pytest.raises(youtube_api.YouTubeApiError, match="expected one"):
         youtube_api.my_channel_snippet(service)
+
+
+# ── R10 (D-043): growth's two reads ─────────────────────────────────────────
+
+def test_channels_info_asks_for_status_and_parses_made_for_kids_both_ways():
+    kids = dict(_item(), status={"madeForKids": True})
+    adult = dict(_item(cid="UC" + "b" * 22), status={"madeForKids": False})
+    unsaid = _item(cid="UC" + "c" * 22)
+    service, http = _service((200, {"items": [kids, adult, unsaid]}))
+    got = youtube_api.channels_info(service, [CID, "UC" + "b" * 22, "UC" + "c" * 22])
+    assert "status" in http.request_sequence[0][0]
+    assert got[CID]["made_for_kids"] is True
+    assert got["UC" + "b" * 22]["made_for_kids"] is False
+    assert got["UC" + "c" * 22]["made_for_kids"] is None
+
+
+def test_search_recent_video_channels_sends_a_dated_video_search_and_dedupes():
+    def hit(cid, name):
+        return {"id": {"videoId": "v" + cid[-3:]},
+                "snippet": {"channelId": cid, "channelTitle": name}}
+    b = "UC" + "b" * 22
+    service, http = _service((200, {"items": [hit(CID, "A"), hit(b, "B"), hit(CID, "A"),
+                                              {"id": {}, "snippet": {}}]}))
+    got = youtube_api.search_recent_video_channels(
+        service, "analog horror", "2026-11-22T00:00:00Z", max_results=50)
+    assert got == [{"channel_id": CID, "title": "A"}, {"channel_id": b, "title": "B"}]
+    uri = http.request_sequence[0][0]
+    assert "/youtube/v3/search?" in uri
+    assert "type=video" in uri and "order=date" in uri and "maxResults=50" in uri
+    assert "publishedAfter=2026-11-22T00%3A00%3A00Z" in uri

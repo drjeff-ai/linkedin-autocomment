@@ -310,11 +310,30 @@ def search_channels(service, query, max_results=10):
     return out
 
 
+def search_recent_video_channels(service, query, published_after, max_results=50):
+    """``search.list type=video order=date publishedAfter=...`` (100 units). The
+    channels behind the newest matching videos, one entry each, in result
+    order: ``[{channel_id, title}]``. ``published_after`` is an RFC 3339 string.
+    This finds small channels that a relevance search buries (R10)."""
+    resp = _call(service.search().list(part="snippet", type="video", q=query,
+                                       order="date", publishedAfter=published_after,
+                                       maxResults=max_results), "search.list")
+    out, seen = [], set()
+    for item in resp.get("items") or []:
+        sn = item.get("snippet") or {}
+        cid = sn.get("channelId")
+        if cid and cid not in seen:
+            seen.add(cid)
+            out.append({"channel_id": cid, "title": sn.get("channelTitle") or ""})
+    return out
+
+
 def channels_info(service, channel_ids):
     """``channels.list id=...`` for up to 50 ids (1 unit). ``{channel_id:
-    {title, subscribers, uploads_playlist}}``. ``subscribers`` is None when the
-    channel hides its count."""
-    resp = _call(service.channels().list(part="snippet,statistics,contentDetails",
+    {title, subscribers, uploads_playlist, made_for_kids}}``. ``subscribers``
+    is None when the channel hides its count; ``made_for_kids`` is None when
+    Google does not say."""
+    resp = _call(service.channels().list(part="snippet,statistics,contentDetails,status",
                                          id=",".join(channel_ids), maxResults=50),
                  "channels.list")
     return {item.get("id"): _channel_entry(item) for item in resp.get("items") or []}
@@ -329,10 +348,12 @@ def _channel_entry(item):
         except (TypeError, ValueError):
             subs = None
     related = (item.get("contentDetails") or {}).get("relatedPlaylists") or {}
+    kids = (item.get("status") or {}).get("madeForKids")
     return {
         "title": (item.get("snippet") or {}).get("title") or "",
         "subscribers": subs,
         "uploads_playlist": related.get("uploads"),
+        "made_for_kids": kids if isinstance(kids, bool) else None,
     }
 
 
@@ -343,7 +364,7 @@ def channel_by_handle(service, handle):
     handle = (handle or "").strip()
     if not handle or handle == "@":
         raise YouTubeApiError("channels.list forHandle needs a handle")
-    resp = _call(service.channels().list(part="snippet,statistics,contentDetails",
+    resp = _call(service.channels().list(part="snippet,statistics,contentDetails,status",
                                          forHandle=handle), "channels.list")
     items = [i for i in resp.get("items") or [] if i.get("id")]
     if not items:

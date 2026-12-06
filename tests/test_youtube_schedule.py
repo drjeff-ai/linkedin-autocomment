@@ -20,7 +20,7 @@ from linkedin_automation import youtube_channel as yt
 from linkedin_automation import youtube_engage as ye
 import test_youtube_engage as base
 from test_youtube_engage import (
-    NOW, OLD_SCOPES, PROFILE, FakeApi, FakeGenerator, _today, engage, inserted,
+    CREATOR_B, NOW, OLD_SCOPES, PROFILE, FakeApi, FakeGenerator, _today, engage, inserted,
     ledger_with, pt, quota_entries, seed, store, store_token_scopes, usage_lines,
     write_config)
 
@@ -172,21 +172,25 @@ def test_morning_finds_then_drafts_up_to_the_cap_and_5_replies(env):
     assert code == ye.EXIT_OK
     assert summary["limits"] == {ye.KIND_VIDEO: 12, ye.KIND_REPLY: 5}
     assert summary["find"]["videos"] == ["vidNEW1", "vidNEW2"]
-    assert sorted(summary["draft"]["drafted"]) == ["cmtVIEWER", "vidNEW1", "vidNEW2"]
+    # Both videos are creator A's: one draft per creator, the newest video.
+    assert sorted(summary["draft"]["drafted"]) == ["cmtVIEWER", "vidNEW1"]
     assert ("youtube-morning topfive: cap 10; 0 video draft(s) waiting of 12 -> "
-            "draft up to 12; 0 reply draft(s) waiting of 5 -> draft up to 5") in env["lines"]
+            "draft up to 12; 0 reply draft(s) waiting of 5 -> draft up to 5 "
+            "(approved drafts waiting to post are not counted: 0 video, 0 reply)"
+            ) in env["lines"]
 
 
-def test_morning_counts_waiting_drafts_approved_or_not(env):
-    seed(key="vidW1")
-    seed(key="vidW2", approve=False)
+def test_morning_target_counts_only_unapproved_drafts(env):
+    seed(key="vidW1", creator=CREATOR_B)                 # approved: not counted
+    seed(key="vidW2", approve=False, creator=CREATOR_B)  # waiting for approval
     seed(key="cmtW1", kind=ye.KIND_REPLY, approve=False)
     _c, summary, _api = morning(env)
-    assert summary["counts"]["waiting_videos"] == 2
+    assert summary["counts"]["waiting_videos"] == 1
+    assert summary["counts"]["approved_videos"] == 1
     assert summary["counts"]["waiting_replies"] == 1
-    assert summary["limits"] == {ye.KIND_VIDEO: 10, ye.KIND_REPLY: 4}
+    assert summary["limits"] == {ye.KIND_VIDEO: 11, ye.KIND_REPLY: 4}
     drafted = summary["draft"]["drafted"]
-    assert sorted(k for k in drafted if k.startswith("vid")) == ["vidNEW1", "vidNEW2"]
+    assert sorted(k for k in drafted if k.startswith("vid")) == ["vidNEW1"]
 
 
 def test_morning_floors_at_zero_when_more_are_waiting_than_the_cap(env):
@@ -262,7 +266,7 @@ def test_scheduled_morning_refuses_before_find(env):
 def test_scheduled_morning_runs_when_auto_run_is_true(env):
     set_auto_run(env, True)
     code, summary, _api = morning(env, scheduled=True)
-    assert code == ye.EXIT_OK and len(summary["draft"]["drafted"]) == 3
+    assert code == ye.EXIT_OK and len(summary["draft"]["drafted"]) == 2
 
 
 def test_pick_new_limits_each_kind_and_skips_unnamed_kinds():
