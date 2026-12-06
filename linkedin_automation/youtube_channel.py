@@ -117,7 +117,10 @@ CONFIG_KEYS = {"vp_brand", "vp_root", "channel_id", "content_root",
                "item_prefix", "video_suffix", "metadata_format"}
 REQUIRED_KEYS = ("vp_brand", "vp_root", "channel_id", "content_root",
                  "publish_time", "tz")
-QUOTA_KEYS = {"daily_limit", "upload_units", "comment_units", "thumbnail_units"}
+QUOTA_KEYS = {"daily_limit", "upload_units", "comment_units", "thumbnail_units",
+              "engage_reserve"}
+#: Units `schedule` leaves unspent each day so comment runs can still run (DEC-088).
+DEFAULT_ENGAGE_RESERVE = 1500
 
 
 class YouTubeRefused(RuntimeError):
@@ -142,6 +145,7 @@ class YouTubeConfig:
     comment_units: int
     category_id: str
     thumbnail_units: int = DEFAULT_THUMBNAIL_UNITS
+    engage_reserve: int = DEFAULT_ENGAGE_RESERVE
     item_prefix: str = DEFAULT_ITEM_PREFIX
     #: One suffix, or a tuple tried in order (the first file that matches wins).
     video_suffix: object = DEFAULT_VIDEO_SUFFIX
@@ -151,6 +155,12 @@ class YouTubeConfig:
 def _positive_int(value, where):
     if isinstance(value, bool) or not isinstance(value, int) or value < 1:
         raise YouTubeRefused("%s must be a whole number >= 1, got %r" % (where, value))
+    return value
+
+
+def _non_negative_int(value, where):
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        raise YouTubeRefused("%s must be a whole number >= 0, got %r" % (where, value))
     return value
 
 
@@ -209,6 +219,9 @@ def youtube_config(profile, profile_cfg=None) -> YouTubeConfig:
         thumbnail_units=_positive_int(
             quota.get("thumbnail_units", DEFAULT_THUMBNAIL_UNITS),
             where + ".quota.thumbnail_units"),
+        engage_reserve=_non_negative_int(
+            quota.get("engage_reserve", DEFAULT_ENGAGE_RESERVE),
+            where + ".quota.engage_reserve"),
         item_prefix=item_prefix, video_suffix=video_suffix,
         metadata_format=metadata_format,
     )
@@ -663,6 +676,19 @@ def quota_refusal(ledger, day, units, limit):
     if used + units > limit:
         return ("quota: %d of %d units used on %s (Pacific); %d more would "
                 "exceed it" % (used, limit, day, units))
+    return None
+
+
+def reserve_refusal(ledger, day, cfg, extra=0):
+    """Why the next upload must not run, or None. Only ``schedule`` asks: an
+    upload plus its thumbnail may not eat into the units kept for comments
+    (DEC-088). ``extra`` is units already spoken for (e.g. the channel check)."""
+    if cfg.engage_reserve <= 0:
+        return None
+    used = quota_used(ledger, day)
+    if used + extra + cfg.upload_units + cfg.thumbnail_units > cfg.daily_limit - cfg.engage_reserve:
+        return ("quota: %d of %d used; next upload would leave under the %d kept "
+                "for comments; stopping" % (used, cfg.daily_limit, cfg.engage_reserve))
     return None
 
 
@@ -1233,6 +1259,11 @@ def schedule(profile, max_uploads=None, dry_run=False, now=None, api=None, out=p
                 if max_uploads is not None and n >= max_uploads:
                     out("  WOULD LEAVE QUEUED: %s  (--max-uploads %d)" % (item_id, max_uploads))
                     continue
+                held = reserve_refusal(ledger, day, cfg,
+                                       extra=projected - quota_used(ledger, day))
+                if held:
+                    out("  WOULD STOP: %s  (%s)" % (item_id, held))
+                    break
                 if projected + cfg.upload_units > cfg.daily_limit:
                     out("  WOULD LEAVE QUEUED: %s  (quota)" % item_id)
                     continue
@@ -1266,8 +1297,9 @@ def _upload_dated(profile, cfg, state, ledger, dated, max_uploads, now, api, out
     if not todo:
         out("%s: nothing to upload" % tag)
         return EXIT_OK, summary
-    reason = quota_refusal(ledger, quota_day(now), CHANNEL_CHECK_UNITS + cfg.upload_units,
-                           cfg.daily_limit)
+    reason = (reserve_refusal(ledger, quota_day(now), cfg, extra=CHANNEL_CHECK_UNITS)
+              or quota_refusal(ledger, quota_day(now), CHANNEL_CHECK_UNITS + cfg.upload_units,
+                               cfg.daily_limit))
     if reason:
         summary["remaining"] = todo + summary["remaining"]
         return refuse(EXIT_REFUSED, reason + "; nothing was uploaded")
@@ -1290,7 +1322,8 @@ def _upload_dated(profile, cfg, state, ledger, dated, max_uploads, now, api, out
             problem = "media file missing: %s" % media
         elif not rec.get("title") or not rec.get("description"):
             problem = "no title or description"
-        reason = quota_refusal(ledger, quota_day(now), cfg.upload_units, cfg.daily_limit)
+        reason = (reserve_refusal(ledger, quota_day(now), cfg)
+                  or quota_refusal(ledger, quota_day(now), cfg.upload_units, cfg.daily_limit))
         if problem or reason:
             summary["remaining"] = todo[idx:] + summary["remaining"]
             summary["stopped"] = {"item": item_id, "error": problem or reason,
@@ -1682,7 +1715,8 @@ def publishing_view(profile, now=None):
     else:
         skipped, new_folders = None, None
         intake_note = summary.get("refused") or "intake could not check the folders"
-    left = max(0, (cfg.daily_limit - used - CHANNEL_CHECK_UNITS) // cfg.upload_units)
+    left = max(0, (cfg.daily_limit - cfg.engage_reserve - used - CHANNEL_CHECK_UNITS)
+               // (cfg.upload_units + cfg.thumbnail_units))
     return {
         "configured": True, "profile": profile,
         "counts": {k: counts.get(k, 0) for k in
@@ -1692,7 +1726,8 @@ def publishing_view(profile, now=None):
         "runway_days": runway,
         "skipped": skipped, "new_folders": new_folders, "intake_note": intake_note,
         "quota": {"day": day, "used": used, "limit": cfg.daily_limit,
-                  "upload_units": cfg.upload_units, "uploads_left": left},
+                  "upload_units": cfg.upload_units, "uploads_left": left,
+                  "engage_reserve": cfg.engage_reserve},
         "log_tail": _tail(os.path.join(pm.DATA_ROOT, UPLOAD_LOG_RELPATH),
                           UPLOAD_LOG_TAIL),
     }
