@@ -328,7 +328,8 @@ def test_add_and_remove_on_the_watch_list(env):
     assert ids == [CREATOR_A, CREATOR_B]
     entry = ye.engage_config(PROFILE).watch_list[1]
     assert entry == {"channel_id": CREATOR_B, "title": "Creator B", "subscribers": 5,
-                     "added_at": yt.utc_z(NOW)}
+                     "added_at": yt.utc_z(NOW), "tier": ye.TIER_REACH,
+                     "source": ye.SOURCE_MANUAL}
     assert ye.remove_from_watch_list(PROFILE, CREATOR_A) is True
     assert ye.remove_from_watch_list(PROFILE, CREATOR_A) is False
     assert [e["channel_id"] for e in ye.engage_config(PROFILE).watch_list] == [CREATOR_B]
@@ -1122,7 +1123,7 @@ def test_status_view_reports_the_comment_scope(env):
 
 @pytest.mark.parametrize("command", ["find", "draft", "engage"])
 def test_each_dry_run_names_the_refusal_and_calls_nothing(env, command):
-    seed()
+    seed(creator=CREATOR_B)   # a waiting draft on A would block a new draft on A
     s = store()
     rec = ye._video_record(video("vidNEW9", 1), NOW)
     s.posts["vidNEW9"] = rec

@@ -82,14 +82,55 @@ CREATOR_COOLDOWN = timedelta(days=1)
 
 #: Find: videos and threads younger than this.
 LOOKBACK = timedelta(days=7)
-#: Find: pages of one uploads playlist (50 a page).
-PLAYLIST_MAX_PAGES = 2
+#: Find: pages of one uploads playlist (50 a page). One, since R10 reads a
+#: rotating 40 channels a run rather than every channel twice.
+PLAYLIST_MAX_PAGES = 1
+#: Find (R10, DEC-089): watch-list channels read a run, oldest ``last_read_at``
+#: first (never-read first).
+FIND_CHANNELS_PER_RUN = 40
 #: Dedupe: pages of the video's threads (or the thread's replies) to search.
 DEDUPE_MAX_PAGES = 3
 #: Morning: replies on our own videos drafted ahead, minus those waiting (Y2-S).
 MORNING_REPLY_DRAFTS = 5
-#: Morning: video drafts waiting, the cap plus 2 spare (some get trashed).
+#: Morning: video drafts waiting for approval (approved ones do not count,
+#: DEC-089), the cap plus 2 spare (some get trashed).
 MORNING_VIDEO_DRAFTS = VIDEO_DAILY_CAP + 2
+#: Draft (R10): of one run's video drafts, at least this many from the collab
+#: tier when that many collab creators have new videos.
+COLLAB_MIN_DRAFTS = 4
+#: Poster (R10): an approved video draft whose video is older than this is not
+#: posted; it goes to TRASH as ``youtube_stale``.
+STALE_AFTER = timedelta(days=7)
+
+# ── watch-list growth (R10, DEC-089) ────────────────────────────────────────
+
+#: A profile's watch list grows to ``engagement.watch_target`` (default 150),
+#: and never past ``WATCH_MAX``.
+WATCH_TARGET_DEFAULT = 150
+WATCH_MAX = 200
+#: Tiers: ``collab`` is COLLAB_MIN_SUBS..COLLAB_MAX_SUBS subscribers inclusive.
+TIER_COLLAB = "collab"
+TIER_REACH = "reach"
+TIERS = (TIER_COLLAB, TIER_REACH)
+COLLAB_MIN_SUBS = 5000
+COLLAB_MAX_SUBS = 15000
+#: Growth fills collab channels first until the list holds this many; reach
+#: channels may then fill only ``watch_target - COLLAB_GOAL`` places.
+COLLAB_GOAL = 40
+#: A channel must have at least this many subscribers, and an upload this
+#: recent, to be added.
+GROW_MIN_SUBS = 1000
+GROW_MAX_UPLOAD_AGE = timedelta(days=14)
+#: Videos searched by date look back this far.
+GROW_VIDEO_LOOKBACK = timedelta(days=14)
+GROW_SEARCHES_PER_RUN = 3
+GROW_RESULTS = 50
+#: Units one run may spend, searches and lookups together.
+GROW_MAX_UNITS = 320
+GROW_MODE_CHANNELS = "channels"   # search.list type=channel, by relevance
+GROW_MODE_VIDEOS = "videos"       # search.list type=video, by date, last 14 days
+SOURCE_MANUAL = "manual"
+SOURCE_GROWTH = "growth:"
 
 #: Draft: top comments given to the generator as context.
 TOP_COMMENTS = 20
@@ -113,6 +154,8 @@ REASON_AMBIGUOUS = "youtube_ambiguous"
 REASON_COMMENTS_DISABLED = "youtube_comments_disabled"
 #: A video with nothing to react to once sponsor text is stripped (DEC-080).
 REASON_NO_CONTENT = "youtube_no_content"
+#: An approved video draft whose video is over ``STALE_AFTER`` old (R10).
+REASON_STALE = "youtube_stale"
 
 # Refusals.
 REFUSE_WINDOW = "outside_window"
@@ -126,8 +169,9 @@ REFUSE_ATTEMPT = "unresolved_attempt"
 
 ENGAGEMENT_KEY = "engagement"
 ENGAGEMENT_KEYS = {"channel_name", "channel_handle", "watch_list", "auto_run",
-                   "register"}
-WATCH_KEYS = {"channel_id", "title", "subscribers", "added_at"}
+                   "register", "discover_queries", "watch_target", "removed_channels"}
+WATCH_KEYS = {"channel_id", "title", "subscribers", "added_at",
+              "tier", "source", "last_upload_at"}
 CHANNEL_ID_RE = re.compile(r"^UC[A-Za-z0-9_-]{22}$")
 
 LEDGER_NAME = "engage_ledger.json"
@@ -135,6 +179,22 @@ LEDGER_NAME = "engage_ledger.json"
 
 class EngageRefused(yt.YouTubeRefused):
     """A check failed before anything was sent."""
+
+
+def tier_for(subscribers):
+    """``collab`` for 5,000 to 15,000 subscribers inclusive, else ``reach``. A
+    hidden count (None) is ``reach``."""
+    if isinstance(subscribers, bool) or not isinstance(subscribers, int):
+        return TIER_REACH
+    return TIER_COLLAB if COLLAB_MIN_SUBS <= subscribers <= COLLAB_MAX_SUBS \
+        else TIER_REACH
+
+
+def entry_tier(entry):
+    """A watch-list entry's tier: the stored one, or computed from its
+    subscribers when the entry predates tiers."""
+    stored = (entry or {}).get("tier")
+    return stored if stored in TIERS else tier_for((entry or {}).get("subscribers"))
 
 
 # ── config ──────────────────────────────────────────────────────────────────
@@ -150,6 +210,9 @@ class EngageConfig:
     comment_units: int
     auto_run: bool = False   # scheduled runs allowed (DEC-076); approval is still per item
     register: str = platform_policy.DEFAULT_REGISTER   # the YouTube voice (DEC-077)
+    discover_queries: tuple = ()      # growth's search phrases (strategist-owned)
+    watch_target: int = WATCH_TARGET_DEFAULT
+    removed_channels: tuple = ()      # growth never re-adds these
 
 
 def _raw_engagement(cfg, profile):
@@ -180,9 +243,26 @@ def parse_engagement(raw, where="scheduled_posting.platforms.youtube.engagement"
         if not isinstance(raw["register"], str) or raw["register"] not in known:
             raise EngageRefused("%s.register is %r; known registers: %s"
                                 % (where, raw["register"], ", ".join(known)))
+    queries = raw.get("discover_queries", [])
+    if not isinstance(queries, list) or not all(
+            isinstance(q, str) and q.strip() for q in queries):
+        raise EngageRefused("%s.discover_queries must be a list of search phrases"
+                            % where)
+    if "watch_target" in raw:
+        wt = raw["watch_target"]
+        if isinstance(wt, bool) or not isinstance(wt, int) or not 1 <= wt <= WATCH_MAX:
+            raise EngageRefused("%s.watch_target must be a whole number from 1 to %d, "
+                                "not %r" % (where, WATCH_MAX, wt))
+    removed = raw.get("removed_channels", [])
+    if not isinstance(removed, list) or not all(
+            isinstance(c, str) and CHANNEL_ID_RE.match(c) for c in removed):
+        raise EngageRefused("%s.removed_channels must be a list of channel ids" % where)
     watch = raw.get("watch_list", [])
     if not isinstance(watch, list):
         raise EngageRefused("%s.watch_list must be a list" % where)
+    if len(watch) > WATCH_MAX:
+        raise EngageRefused("%s.watch_list has %d channels; the limit is %d"
+                            % (where, len(watch), WATCH_MAX))
     seen = set()
     for i, entry in enumerate(watch):
         if not isinstance(entry, dict):
@@ -198,6 +278,13 @@ def parse_engagement(raw, where="scheduled_posting.platforms.youtube.engagement"
         if cid in seen:
             raise EngageRefused("%s.watch_list lists %s twice" % (where, cid))
         seen.add(cid)
+        if "tier" in entry and entry["tier"] not in TIERS:
+            raise EngageRefused("%s.watch_list[%d].tier must be %s, not %r"
+                                % (where, i, " or ".join(TIERS), entry["tier"]))
+        for key in ("source", "last_upload_at"):
+            if key in entry and entry[key] is not None and not isinstance(entry[key], str):
+                raise EngageRefused("%s.watch_list[%d].%s must be text"
+                                    % (where, i, key))
     return raw
 
 
@@ -214,7 +301,10 @@ def engage_config(profile, profile_cfg=None) -> EngageConfig:
         watch_list=tuple(dict(e) for e in raw.get("watch_list", [])),
         daily_limit=base.daily_limit, comment_units=base.comment_units,
         auto_run=raw.get("auto_run", False),
-        register=raw.get("register", platform_policy.DEFAULT_REGISTER))
+        register=raw.get("register", platform_policy.DEFAULT_REGISTER),
+        discover_queries=tuple(q.strip() for q in raw.get("discover_queries", [])),
+        watch_target=min(raw.get("watch_target", WATCH_TARGET_DEFAULT), WATCH_MAX),
+        removed_channels=tuple(raw.get("removed_channels", [])))
 
 
 def _edit_engagement(profile, mutate):
@@ -238,9 +328,12 @@ def _edit_engagement(profile, mutate):
     return result
 
 
-def add_to_watch_list(profile, channel_id, title="", subscribers=None, now=None):
-    """Add one channel. The explicit add: discover never calls this.
-    Returns True when it was added, False when it was already listed."""
+def add_to_watch_list(profile, channel_id, title="", subscribers=None, now=None,
+                      source=SOURCE_MANUAL, last_upload_at=None):
+    """Add one channel by hand (``source`` ``manual``). Discover never calls
+    this. An explicit add also lifts a removal: the channel leaves
+    ``removed_channels``. Returns True when it was added, False when it was
+    already listed or the list is at ``WATCH_MAX``."""
     now = now or datetime.now(timezone.utc)
     if not isinstance(channel_id, str) or not CHANNEL_ID_RE.match(channel_id):
         raise EngageRefused("not a channel id: %r" % (channel_id,))
@@ -252,18 +345,32 @@ def add_to_watch_list(profile, channel_id, title="", subscribers=None, now=None)
         watch = eng.setdefault("watch_list", [])
         if any(e.get("channel_id") == channel_id for e in watch):
             return False
-        watch.append({"channel_id": channel_id, "title": str(title or "")[:200],
-                      "subscribers": subscribers, "added_at": yt.utc_z(now)})
+        if len(watch) >= WATCH_MAX:
+            raise EngageRefused("the watch list is at its limit of %d channels"
+                                % WATCH_MAX)
+        eng["removed_channels"] = [c for c in eng.get("removed_channels", [])
+                                   if c != channel_id]
+        entry = {"channel_id": channel_id, "title": str(title or "")[:200],
+                 "subscribers": subscribers, "added_at": yt.utc_z(now),
+                 "tier": tier_for(subscribers), "source": source}
+        if last_upload_at:
+            entry["last_upload_at"] = last_upload_at
+        watch.append(entry)
         return True
     return _edit_engagement(profile, mutate)
 
 
 def remove_from_watch_list(profile, channel_id):
-    """Remove one channel. Returns True when it was listed."""
+    """Remove one channel, and record it in ``removed_channels`` so growth
+    never brings it back. Returns True when it was listed."""
     def mutate(eng):
         watch = eng.get("watch_list") or []
         kept = [e for e in watch if e.get("channel_id") != channel_id]
         eng["watch_list"] = kept
+        removed = eng.setdefault("removed_channels", [])
+        if (isinstance(channel_id, str) and CHANNEL_ID_RE.match(channel_id)
+                and channel_id not in removed):
+            removed.append(channel_id)
         return len(kept) != len(watch)
     return _edit_engagement(profile, mutate)
 
@@ -276,7 +383,8 @@ def ledger_path(profile):
 
 def empty_ledger():
     return {"version": 1, "ramp_started_at": None, "next_allowed_at": None,
-            "attempting": None, "uploads_playlists": {}, "comments": []}
+            "attempting": None, "uploads_playlists": {}, "comments": [],
+            "last_read_at": {}, "growth": {"next_query": 0, "uses": {}}}
 
 
 def load_ledger(profile):
@@ -713,6 +821,250 @@ def discover(profile, query, dry_run=False, now=None, api=None, out=print):
     return _run(profile, "discover", dry_run, out, body)
 
 
+# ── youtube-grow (R10, DEC-089) ─────────────────────────────────────────────
+
+class _GrowStop(Exception):
+    """Growth stops cleanly: the unit budget or the day's quota would be passed."""
+
+
+def _chunks(items, size=50):
+    for start in range(0, len(items), size):
+        yield items[start:start + size]
+
+
+def growth_mode(growth, query):
+    """The search mode for ``query``'s next use: relevance channels, then
+    videos by date, alternating each time the query is used."""
+    uses = (growth or {}).get("uses") or {}
+    return GROW_MODE_CHANNELS if int(uses.get(query, 0)) % 2 == 0 else GROW_MODE_VIDEOS
+
+
+def _tier_counts(watch):
+    collab = sum(1 for e in watch if entry_tier(e) == TIER_COLLAB)
+    return collab, len(watch) - collab
+
+
+def grow_watch_list(profile, dry_run=False, max_units=None, now=None, api=None,
+                    out=print):
+    """Add channels to the watch list until it holds ``watch_target`` (default
+    150, never over ``WATCH_MAX``). No call is made when the list is full or the
+    profile has no ``discover_queries``.
+
+    Each run takes the next queries in order (at most ``GROW_SEARCHES_PER_RUN``;
+    the place is ``growth.next_query`` in the engage ledger), alternating a
+    relevance search for channels with a by-date search for videos from the last
+    14 days (which is what surfaces small channels). A channel is added only if
+    it is not ours, not listed, not in ``removed_channels``, has at least 1,000
+    subscribers, was uploaded to in the last 14 days and is not made for kids.
+    Collab-tier candidates come first while the list holds under 40 of them; a
+    reach candidate is added only while reach channels number under
+    ``watch_target - 40``.
+
+    A run spends at most ``max_units`` (default and ceiling ``GROW_MAX_UNITS``).
+    Before every call it checks that budget and the day's quota, and stops
+    cleanly when either would be passed; every call is charged first, as in
+    :func:`discover`."""
+    now = now or datetime.now(timezone.utc)
+    api = api or youtube_api
+    budget = GROW_MAX_UNITS if max_units is None else max(0, min(int(max_units),
+                                                                   GROW_MAX_UNITS))
+
+    def body(ctx):
+        cfg = ctx.cfg
+        queries = list(cfg.discover_queries)
+        target = min(cfg.watch_target, WATCH_MAX)
+        watch = list(cfg.watch_list)
+        ctx.summary.update(added=[], spent=0, searches=0, stopped=None)
+        if not queries:
+            ctx.emit("%s: no discover_queries in this profile's engagement config; "
+                     "nothing to do, no call made" % ctx.tag)
+            return EXIT_OK, ctx.summary
+        if len(watch) >= target:
+            ctx.emit("%s: the watch list holds %d of %d channels; nothing to do, no "
+                     "call made" % (ctx.tag, len(watch), target))
+            return EXIT_OK, ctx.summary
+        ledger = load_ledger(profile)
+        growth = ledger.setdefault("growth", {})
+        growth.setdefault("next_query", 0)
+        uses = growth.setdefault("uses", {})
+        g = _Google(ctx, api, now)
+        if dry_run:
+            idx = int(growth["next_query"]) % len(queries)
+            plan = []
+            for k in range(min(GROW_SEARCHES_PER_RUN, len(queries))):
+                q = queries[(idx + k) % len(queries)]
+                plan.append("%r (%s)" % (q, growth_mode(growth, q)))
+            ctx.emit("%s: would run up to %d search(es), %s; each is %d units, then "
+                     "channels.list (%d unit a batch of 50) and playlistItems (%d unit "
+                     "a candidate); at most %d units this run; %d units left today; "
+                     "list %d of %d; no Google call was made"
+                     % (ctx.tag, GROW_SEARCHES_PER_RUN, ", ".join(plan), SEARCH_UNITS,
+                        LIST_UNITS, LIST_UNITS, budget, g.units_left(), len(watch),
+                        target))
+            return EXIT_OK, ctx.summary
+
+        spent = 0
+        collab_n, reach_n = _tier_counts(watch)
+        listed = {e["channel_id"] for e in watch}
+        removed = set(cfg.removed_channels)
+        cached = ledger.setdefault("uploads_playlists", {})
+        pending, added = [], []
+        rejected = {}
+        searches = 0
+        stopped = None
+        error = None
+
+        def reject(why):
+            rejected[why] = rejected.get(why, 0) + 1
+
+        def call(units, op, item, fn, *args, **kwargs):
+            nonlocal spent
+            if spent + units > budget:
+                raise _GrowStop("the %d-unit budget for this run" % budget)
+            if g.units_left() < units:
+                raise _GrowStop("the day's quota (%d units left, %s needs %d)"
+                                % (g.units_left(), op, units))
+            day = yt.quota_day(now)
+            before = yt.quota_used(g.quota, day)
+            try:
+                return g.call(units, op, item, fn, *args, **kwargs)
+            finally:
+                spent += yt.quota_used(g.quota, day) - before
+
+        def flush():
+            if not pending:
+                return
+            entries = list(pending)
+            pending.clear()
+
+            def mutate(eng):
+                have = {e.get("channel_id") for e in eng.setdefault("watch_list", [])}
+                for entry in entries:
+                    if entry["channel_id"] not in have and len(eng["watch_list"]) < WATCH_MAX:
+                        eng["watch_list"].append(entry)
+            _edit_engagement(profile, mutate)
+
+        try:
+            for _ in range(GROW_SEARCHES_PER_RUN):
+                if len(watch) + len(added) >= target:
+                    break
+                idx = int(growth["next_query"]) % len(queries)
+                query = queries[idx]
+                mode = growth_mode(growth, query)
+                if mode == GROW_MODE_CHANNELS:
+                    found = call(SEARCH_UNITS, "search.list", "q=%s" % query,
+                                 api.search_channels, query, max_results=GROW_RESULTS)
+                else:
+                    found = call(SEARCH_UNITS, "search.list", "q=%s videos" % query,
+                                 api.search_recent_video_channels, query,
+                                 yt.utc_z(now - GROW_VIDEO_LOOKBACK),
+                                 max_results=GROW_RESULTS)
+                # The search was made (and charged): the cursor moves on.
+                growth["next_query"] = (idx + 1) % len(queries)
+                uses[query] = int(uses.get(query, 0)) + 1
+                save_ledger(profile, ledger)
+                searches += 1
+                cands, seen = [], set()
+                for f in found:
+                    cid = f.get("channel_id")
+                    if not cid or cid in seen:
+                        continue
+                    seen.add(cid)
+                    if cid == cfg.channel_id:
+                        reject("our own channel")
+                    elif cid in listed:
+                        reject("already listed")
+                    elif cid in removed:
+                        reject("removed by Jeff")
+                    else:
+                        cands.append(f)
+                info = {}
+                for batch in _chunks([f["channel_id"] for f in cands]):
+                    info.update(call(LIST_UNITS, "channels.list growth", None,
+                                     api.channels_info, batch) or {})
+                passed = []
+                for f in cands:
+                    i = info.get(f["channel_id"]) or {}
+                    subs = i.get("subscribers")
+                    if subs is None or subs < GROW_MIN_SUBS:
+                        reject("under %d subscribers or hidden" % GROW_MIN_SUBS)
+                    elif i.get("made_for_kids") is True:
+                        reject("made for kids")
+                    elif not i.get("uploads_playlist"):
+                        reject("no uploads playlist")
+                    else:
+                        passed.append({"channel_id": f["channel_id"],
+                                       "title": i.get("title") or f.get("title") or "",
+                                       "subscribers": subs, "tier": tier_for(subs),
+                                       "playlist": i["uploads_playlist"]})
+                if collab_n < COLLAB_GOAL:
+                    passed.sort(key=lambda c: c["tier"] != TIER_COLLAB)   # stable
+                for c in passed:
+                    if len(watch) + len(added) >= target:
+                        break
+                    if c["tier"] == TIER_REACH and reach_n >= target - COLLAB_GOAL:
+                        reject("reach ceiling")
+                        continue
+                    items, _t = call(LIST_UNITS, "playlistItems.list", c["channel_id"],
+                                     api.playlist_page, c["playlist"], None)
+                    newest = None
+                    for v in items:
+                        try:
+                            when = _parse(v.get("published_at"))
+                        except ValueError:
+                            when = None
+                        if when is not None and (newest is None or when > newest):
+                            newest = when
+                    if newest is None or now - newest > GROW_MAX_UPLOAD_AGE:
+                        reject("no upload in the last %d days"
+                               % GROW_MAX_UPLOAD_AGE.days)
+                        continue
+                    entry = {"channel_id": c["channel_id"], "title": c["title"][:200],
+                             "subscribers": c["subscribers"], "added_at": yt.utc_z(now),
+                             "tier": c["tier"], "source": SOURCE_GROWTH + query,
+                             "last_upload_at": yt.utc_z(newest)}
+                    pending.append(entry)
+                    added.append(entry)
+                    listed.add(c["channel_id"])
+                    cached[c["channel_id"]] = c["playlist"]
+                    if c["tier"] == TIER_COLLAB:
+                        collab_n += 1
+                    else:
+                        reach_n += 1
+                    ctx.emit("  ADDED: %s  %s subscribers  %s  via %r"
+                             % (c["title"][:60], c["subscribers"], c["tier"], query))
+                flush()
+        except _GrowStop as stop:
+            stopped = str(stop)
+        except youtube_api.YouTubeApiError as exc:
+            error = str(exc)
+        except EngageRefused as exc:
+            error = str(exc)
+            ctx.summary["refused"] = error
+        finally:
+            flush()
+            save_ledger(profile, ledger)
+        ctx.summary.update(added=[e["channel_id"] for e in added], spent=spent,
+                           searches=searches, stopped=stopped, rejected=rejected)
+        if rejected:
+            ctx.emit("%s: not added: %s" % (ctx.tag, ", ".join(
+                "%d %s" % (n, w) for w, n in sorted(rejected.items()))))
+        if stopped:
+            ctx.emit("%s: stopped cleanly: %s" % (ctx.tag, stopped))
+        new_collab = sum(1 for e in added if e["tier"] == TIER_COLLAB)
+        ctx.emit("%s: added %d (collab %d, reach %d); list now %d of %d; collab %d of "
+                 "%d; spent %d units"
+                 % (ctx.tag, len(added), new_collab, len(added) - new_collab,
+                    len(watch) + len(added), target, collab_n, COLLAB_GOAL, spent))
+        if error:
+            ctx.emit("%s: STOP: %s" % (ctx.tag, error))
+            ctx.summary["error"] = error
+            return (EXIT_REFUSED if ctx.summary.get("refused") else EXIT_ERROR), ctx.summary
+        return EXIT_OK, ctx.summary
+
+    return _run(profile, "grow", dry_run, out, body)
+
+
 # ── find ────────────────────────────────────────────────────────────────────
 
 def _video_record(v, now):
@@ -766,10 +1118,25 @@ def _recent(iso, now):
     return when is not None and now - when <= LOOKBACK
 
 
+def rotation(entries, ledger, per_run=None):
+    """The watch-list entries to read this run: the ``FIND_CHANNELS_PER_RUN``
+    with the oldest ``last_read_at`` in the ledger, never-read first. Ties keep
+    list order."""
+    per_run = FIND_CHANNELS_PER_RUN if per_run is None else per_run
+    read_at = ledger.get("last_read_at") or {}
+    ranked = sorted(enumerate(entries),
+                    key=lambda ie: (read_at.get(ie[1]["channel_id"]) or "", ie[0]))
+    return [e for _i, e in ranked[:per_run]]
+
+
 def find(profile, dry_run=False, now=None, api=None, out=print):
     """Land new candidates as NEW: recent videos from watch-list channels we
     have not commented on, and viewers' threads on our videos with no reply
-    from us. A key already in the store, in any state, is never re-added."""
+    from us. A key already in the store, in any state, is never re-added.
+
+    Each run reads only the ``FIND_CHANNELS_PER_RUN`` channels read longest
+    ago (R10, DEC-089), one playlist page each; the reply scan on our own
+    videos is every run."""
     now = now or datetime.now(timezone.utc)
     api = api or youtube_api
 
@@ -781,14 +1148,18 @@ def find(profile, dry_run=False, now=None, api=None, out=print):
         known_videos = {c.get("video_id") for c in ledger["comments"]
                         if c.get("kind") == KIND_VIDEO}
         cached = ledger.setdefault("uploads_playlists", {})
-        watch = [e for e in cfg.watch_list if e["channel_id"] != cfg.channel_id]
+        listed = [e for e in cfg.watch_list if e["channel_id"] != cfg.channel_id]
+        watch = rotation(listed, ledger)
         uncached = [e["channel_id"] for e in watch if not cached.get(e["channel_id"])]
+        read_at = ledger.setdefault("last_read_at", {})
         if dry_run:
-            ctx.emit("%s: would read %d watch-list channel(s) (%s channels.list for "
+            ctx.emit("%s: would read %d of %d watch-list channel(s), the longest "
+                     "unread (%s channels.list for "
                      "uploads playlists, then up to %d playlistItems page(s) each, "
                      "1 unit a page) and 1 commentThreads.list for replies on %s; "
                      "store has %d record(s)"
-                     % (ctx.tag, len(watch), "1" if uncached else "no",
+                     % (ctx.tag, len(watch), len(listed),
+                        "%d batched" % -(-len(uncached) // 50) if uncached else "no",
                         PLAYLIST_MAX_PAGES, cfg.channel_id, len(store.posts)))
             problem = yt.comment_scope_problem(profile)
             if problem:
@@ -802,10 +1173,11 @@ def find(profile, dry_run=False, now=None, api=None, out=print):
         def skip(why):
             skipped[why] = skipped.get(why, 0) + 1
         try:
-            if uncached:
+            for start in range(0, len(uncached), 50):
+                batch = uncached[start:start + 50]
                 info = g.call(LIST_UNITS, "channels.list contentDetails", None,
-                              api.channels_info, uncached)
-                for cid in uncached:
+                              api.channels_info, batch)
+                for cid in batch:
                     pl = (info.get(cid) or {}).get("uploads_playlist")
                     if pl:
                         cached[cid] = pl
@@ -814,6 +1186,7 @@ def find(profile, dry_run=False, now=None, api=None, out=print):
                 pl = cached.get(e["channel_id"])
                 if not pl:
                     skip("no uploads playlist")
+                    read_at[e["channel_id"]] = yt.utc_z(now)   # keep rotating
                     continue
                 token = None
                 for _page in range(PLAYLIST_MAX_PAGES):
@@ -836,6 +1209,9 @@ def find(profile, dry_run=False, now=None, api=None, out=print):
                         added_videos.append(rec["key"])
                     if old or not token:
                         break
+                # Read, so the next run takes the channels read longest ago.
+                read_at[e["channel_id"]] = yt.utc_z(now)
+            save_ledger(profile, ledger)
             if no_comments:
                 threads = []
             else:
@@ -863,6 +1239,7 @@ def find(profile, dry_run=False, now=None, api=None, out=print):
                 added_replies.append(rec["key"])
         except youtube_api.YouTubeApiError as exc:
             store.save()
+            save_ledger(profile, ledger)
             ctx.emit("%s: STOP: %s (%d video(s), %d repl(ies) found before it)"
                      % (ctx.tag, exc, len(added_videos), len(added_replies)))
             ctx.summary.update(videos=added_videos, replies=added_replies,
@@ -988,16 +1365,78 @@ def default_generator(profile, variant, register_name=None):
                                      register_name=register_name)
 
 
-def _pick_new(new, limit, limits):
-    """The NEW records to draft, oldest first: at most ``limit`` in all, or
-    with ``limits`` (``{kind: n}``) at most n of each kind and none of a kind
-    it does not name."""
+def pick_info(store, ledger, cfg):
+    """What :func:`_pick_new` needs beyond the NEW records: the creators with a
+    GENERATED video draft waiting (approved or not), when we last commented on
+    each creator, and the collab-tier creators (from the watch list)."""
+    waiting = {(r.get("youtube") or {}).get("channel_id")
+               for r in store.by_status(post_store.GENERATED)
+               if (r.get("youtube") or {}).get("kind") == KIND_VIDEO}
+    last = {}
+    for c in _live(ledger):
+        if c.get("kind") == KIND_VIDEO and c.get("creator"):
+            at = c.get("at") or ""
+            if at > last.get(c["creator"], ""):
+                last[c["creator"]] = at
+    collab = {e["channel_id"] for e in cfg.watch_list if entry_tier(e) == TIER_COLLAB}
+    return {"waiting": waiting - {None}, "last_comment": last, "collab": collab}
+
+
+def _video_when(rec):
+    yd = rec.get("youtube") or {}
+    return yd.get("published_at") or rec.get("scraped_at") or ""
+
+
+def _pick_videos(videos, n, info):
+    """At most ``n`` NEW video records, one per creator. A creator with a video
+    draft already waiting is skipped; within a creator the newest video wins;
+    creators go in order of our last comment on them, never-commented first,
+    then oldest; of the ``n``, at least ``COLLAB_MIN_DRAFTS`` come from collab
+    creators when that many have new videos, the rest filled in the same
+    order. A record with no creator id stands for a creator of its own."""
+    info = info or {}
+    waiting = info.get("waiting") or set()
+    last = info.get("last_comment") or {}
+    collab = info.get("collab") or set()
+    best = {}
+    for r in videos:
+        cid = (r.get("youtube") or {}).get("channel_id") or ("?" + r.get("key", ""))
+        if cid in waiting:
+            continue
+        cur = best.get(cid)
+        if cur is None or (_video_when(r), r.get("key", "")) > (_video_when(cur), cur.get("key", "")):
+            best[cid] = r
+    order = sorted(best, key=lambda cid: (last.get(cid) is not None, last.get(cid) or "",
+                                          best[cid].get("scraped_at") or "", cid))
+    n = max(0, int(n))
+    chosen = [cid for cid in order if cid in collab][:min(COLLAB_MIN_DRAFTS, n)]
+    for cid in order:
+        if len(chosen) >= n:
+            break
+        if cid not in chosen:
+            chosen.append(cid)
+    chosen.sort(key=order.index)
+    return [best[cid] for cid in chosen]
+
+
+def _pick_new(new, limit, limits, info=None):
+    """The NEW records to draft: at most ``limit`` in all, or with ``limits``
+    (``{kind: n}``) at most n of each kind and none of a kind it does not name.
+
+    Video records follow :func:`_pick_videos` (one per creator, newest video,
+    creators we commented on longest ago first, a collab minimum). Replies go
+    oldest first. With only ``limit``, the picked videos and the replies are
+    merged oldest first and cut to ``limit``."""
     new = sorted(new, key=lambda r: r.get("scraped_at") or "")
+    videos = [r for r in new if (r.get("youtube") or {}).get("kind") == KIND_VIDEO]
+    others = [r for r in new if (r.get("youtube") or {}).get("kind") != KIND_VIDEO]
     if limits is None:
-        return new[:max(0, int(limit))]
+        n = max(0, int(limit))
+        merged = _pick_videos(videos, n, info) + others
+        return sorted(merged, key=lambda r: r.get("scraped_at") or "")[:n]
     left = {k: max(0, int(n)) for k, n in limits.items()}
-    todo = []
-    for r in new:
+    todo = _pick_videos(videos, left.get(KIND_VIDEO, 0), info)
+    for r in others:
         kind = (r.get("youtube") or {}).get("kind")
         if left.get(kind, 0) > 0:
             left[kind] -= 1
@@ -1045,7 +1484,8 @@ def draft(profile, limit=5, dry_run=False, now=None, api=None, make_generator=No
             todo = [store.get(k) for k in keys]
             old_text = {r["key"]: r.get("comment") for r in todo}
         else:
-            todo = _pick_new(store.by_status(post_store.NEW), limit, limits)
+            todo = _pick_new(store.by_status(post_store.NEW), limit, limits,
+                             pick_info(store, load_ledger(profile), ctx.cfg))
         if dry_run and redraft is not None:
             for r in todo:
                 ctx.emit("  WOULD REDRAFT: %s  %s" % (r["key"], (r.get("youtube") or {}).get("kind")))
@@ -1405,6 +1845,7 @@ def engage(profile, dry_run=False, now=None, api=None, rng=None, out=print,
                            next_allowed=None)
         drafts = store.by_status(post_store.GENERATED)
         approved, refused = post_store.split_approved(drafts)
+        approved = _sweep_stale(ctx, store, approved, now, dry_run)
         ctx.summary["not_approved"] = len(refused)
         for rec, reason in refused:
             logger.info("%s: refused %s (%s)", ctx.tag, rec.get("key"), reason)
@@ -1470,6 +1911,42 @@ def engage(profile, dry_run=False, now=None, api=None, rng=None, out=print,
         return _post_one(profile, ctx, store, ledger, key, now, api, rng)
 
     return _run(profile, "engage", dry_run, out, body, scheduled=scheduled)
+
+
+def stale_video(rec, now):
+    """True for a video record published more than ``STALE_AFTER`` before
+    ``now``. No date, or one that does not parse, is not stale."""
+    yd = rec.get("youtube") or {}
+    if yd.get("kind") != KIND_VIDEO:
+        return False
+    try:
+        when = _parse(yd.get("published_at"))
+    except ValueError:
+        return False
+    return when is not None and now - when > STALE_AFTER
+
+
+def _sweep_stale(ctx, store, approved, now, dry_run):
+    """Move approved video drafts whose video is over 7 days old to TRASH
+    (``youtube_stale``, sticky) instead of posting them; logged by title.
+    Unapproved stale drafts are left for Jeff. Returns the approved drafts
+    that remain."""
+    keep = []
+    for rec in approved:
+        if not stale_video(rec, now):
+            keep.append(rec)
+            continue
+        yd = rec.get("youtube") or {}
+        ctx.emit("  STALE: %s  %r published %s; %s to TRASH (%s)" % (
+            rec["key"], yd.get("title"), yd.get("published_at"),
+            "would move" if dry_run else "moved", REASON_STALE))
+        ctx.summary.setdefault("stale", []).append(rec["key"])
+        if not dry_run:
+            rec.update(status=post_store.TRASH, trash_reason=REASON_STALE,
+                       updated_at=yt.utc_z(now))
+    if len(keep) != len(approved) and not dry_run:
+        store.save()
+    return keep
 
 
 def _post_one(profile, ctx, store, ledger, key, now, api, rng):
@@ -1609,26 +2086,32 @@ def _entry(rec, now, outcome, comment_id, live):
 
 # ── youtube-morning (Y2-S, DEC-076) ─────────────────────────────────────────
 
-def waiting_drafts(store):
-    """GENERATED records, approved or not, by kind: drafted and not posted."""
+def waiting_drafts(store, approved=False):
+    """GENERATED records by kind: drafted and not posted. By default only those
+    with no approval, which are what the morning target counts (DEC-089):
+    approved drafts waiting to post do not block new ones. ``approved=True``
+    counts the approved ones instead."""
     out = {KIND_VIDEO: 0, KIND_REPLY: 0}
     for r in store.by_status(post_store.GENERATED):
         kind = (r.get("youtube") or {}).get("kind")
-        if kind in out:
+        if kind in out and post_store.is_approved(r) == approved:
             out[kind] += 1
     return out
 
 
 def morning_limits(ledger, store, now):
     """``({kind: n}, counts)``: draft up to ``MORNING_VIDEO_DRAFTS`` video comments
-    and ``MORNING_REPLY_DRAFTS`` replies, minus the drafts already waiting,
-    floored at 0."""
+    and ``MORNING_REPLY_DRAFTS`` replies, minus the drafts waiting for approval
+    (approved ones are not counted), floored at 0."""
     waiting = waiting_drafts(store)
+    approved = waiting_drafts(store, approved=True)
     cap = daily_cap(ledger, KIND_VIDEO, now)
     limits = {KIND_VIDEO: max(0, MORNING_VIDEO_DRAFTS - waiting[KIND_VIDEO]),
               KIND_REPLY: max(0, MORNING_REPLY_DRAFTS - waiting[KIND_REPLY])}
     counts = {"cap": cap, "video_target": MORNING_VIDEO_DRAFTS,
               "waiting_videos": waiting[KIND_VIDEO], "waiting_replies": waiting[KIND_REPLY],
+              "approved_videos": approved[KIND_VIDEO],
+              "approved_replies": approved[KIND_REPLY],
               "reply_target": MORNING_REPLY_DRAFTS}
     return limits, counts
 
@@ -1639,8 +2122,8 @@ _EXIT_RANK = (EXIT_ERROR, EXIT_PRODUCTION_REFUSED, EXIT_REFUSED, EXIT_OK)
 
 def morning(profile, dry_run=False, now=None, api=None, make_generator=None,
             out=print, scheduled=False):
-    """:func:`find`, then :func:`draft` with :func:`morning_limits`. It never
-    approves anything: drafts wait in Review for Jeff. A refusal or error in
+    """:func:`grow_watch_list`, then :func:`find`, then :func:`draft` with
+    :func:`morning_limits`. It never approves anything: drafts wait in Review for Jeff. A refusal or error in
     find is printed and draft still runs, as each does alone; the exit is the
     most serious of the two."""
     now = now or datetime.now(timezone.utc)
@@ -1661,6 +2144,18 @@ def morning(profile, dry_run=False, now=None, api=None, make_generator=None,
         why = scheduled_refusal(profile, cfg)
         if why:
             return refuse(why)
+    # Growth first (R10, DEC-089). Its error or refusal is logged and find and
+    # draft still run; it never changes the exit code.
+    try:
+        grow_code, summary["grow"] = grow_watch_list(profile, dry_run=dry_run, now=now,
+                                                     api=api, out=out)
+        if grow_code != EXIT_OK:
+            out("%s: growth ended with exit %d; find and draft continue" % (tag, grow_code))
+    except Exception as exc:   # noqa: BLE001 - logged, and find must still run
+        logger.exception("%s: growth failed", tag)
+        summary["grow"] = {"error": "%s: %s" % (type(exc).__name__, exc)}
+        out("%s: growth failed (%s: %s); find and draft continue"
+            % (tag, type(exc).__name__, exc))
     find_code, summary["find"] = find(profile, dry_run=dry_run, now=now, api=api, out=out)
     try:
         limits, counts = morning_limits(load_ledger(profile), load_store(profile), now)
@@ -1669,10 +2164,11 @@ def morning(profile, dry_run=False, now=None, api=None, make_generator=None,
         return min((find_code, code), key=_EXIT_RANK.index), summary
     summary.update(limits=limits, counts=counts)
     out("%s: cap %d; %d video draft(s) waiting of %d -> draft up to %d; "
-        "%d reply draft(s) waiting of %d -> draft up to %d"
+        "%d reply draft(s) waiting of %d -> draft up to %d "
+        "(approved drafts waiting to post are not counted: %d video, %d reply)"
         % (tag, counts["cap"], counts["waiting_videos"], counts["video_target"],
            limits[KIND_VIDEO], counts["waiting_replies"], counts["reply_target"],
-           limits[KIND_REPLY]))
+           limits[KIND_REPLY], counts["approved_videos"], counts["approved_replies"]))
     draft_code, summary["draft"] = draft(profile, dry_run=dry_run, now=now, api=api,
                                          make_generator=make_generator, out=out,
                                          limits=limits)
@@ -1692,7 +2188,11 @@ def status_view(profile, now=None):
         return view
     view.update(configured=True, channel_id=cfg.channel_id,
                 channel_name=cfg.channel_name, channel_handle=cfg.channel_handle,
-                watch_list=list(cfg.watch_list),
+                watch_list=[dict(e, tier=entry_tier(e)) for e in cfg.watch_list],
+                watch_target=cfg.watch_target, watch_max=WATCH_MAX,
+                watch_collab=_tier_counts(cfg.watch_list)[0],
+                watch_reach=_tier_counts(cfg.watch_list)[1],
+                collab_goal=COLLAB_GOAL, read_per_run=FIND_CHANNELS_PER_RUN,
                 token=yt.token_problem(profile) is None,
                 comment_scope=yt.comment_scope_problem(profile) is None
                 and yt.token_problem(profile) is None)

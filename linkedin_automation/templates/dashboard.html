@@ -1220,6 +1220,8 @@ header {
       </div>
       <div class="card">
         <div class="panel-subtitle">Watch list</div>
+        <div id="ytWatchSummary" class="panel-subtitle" style="margin-top:0.25rem"></div>
+        <div style="margin:0.25rem 0"><button class="btn btn-sm" id="ytWatchSortBtn" onclick="toggleYoutubeWatchSort()">Sort by tier: off</button></div>
         <div id="ytWatchList"></div>
       </div>
       <div class="card">
@@ -2869,15 +2871,30 @@ async function loadYoutubeEngage() {
   }
   const outcomes = Object.entries(data.outcomes || {}).map(([k, v]) => `${k} ${v}`).join(', ') || 'none yet';
   status.textContent = `${data.pacing} (${_fmtPT(data.next_allowed)}). Outcomes: ${outcomes}.` + (data.token ? '' : ' No YouTube token yet: run tools/youtube_auth.py.');
-  renderYoutubeWatch(data.watch_list || []);
+  document.getElementById('ytWatchSummary').textContent =
+    `Watch list: ${(data.watch_list || []).length} of ${data.watch_target} channels (collab ${data.watch_collab}, reach ${data.watch_reach}); read ${data.read_per_run} a morning`;
+  ytWatchData = data.watch_list || [];
+  renderYoutubeWatch(ytWatchData);
+}
+
+let ytWatchData = [];
+let ytWatchSortTier = false;
+
+function toggleYoutubeWatchSort() {
+  ytWatchSortTier = !ytWatchSortTier;
+  document.getElementById('ytWatchSortBtn').textContent = 'Sort by tier: ' + (ytWatchSortTier ? 'on' : 'off');
+  renderYoutubeWatch(ytWatchData);
 }
 
 function renderYoutubeWatch(list) {
   const el = document.getElementById('ytWatchList');
   if (!list.length) { el.innerHTML = '<p class="panel-subtitle">No channels yet. Discover some below and add the ones you pick.</p>'; return; }
+  if (ytWatchSortTier) {
+    list = list.slice().sort((a, b) => (a.tier === b.tier ? 0 : (a.tier === 'collab' ? -1 : 1)));
+  }
   el.innerHTML = list.map(e => `
     <div style="display:flex;justify-content:space-between;align-items:center;padding:0.25rem 0">
-      <span><strong>${esc(e.title || e.channel_id)}</strong> · ${e.subscribers == null ? 'subscribers hidden' : esc(e.subscribers) + ' subscribers'} · <code>${esc(e.channel_id)}</code></span>
+      <span><strong>${esc(e.title || e.channel_id)}</strong> · <span class="badge">${esc(e.tier || 'reach')}</span> · ${e.subscribers == null ? 'subscribers hidden' : esc(e.subscribers) + ' subscribers'} · ${esc(e.source || 'manual')} · last upload ${e.last_upload_at ? esc(String(e.last_upload_at).slice(0, 10)) : 'unknown'} · <code>${esc(e.channel_id)}</code></span>
       <button class="btn btn-danger btn-sm" onclick='removeYoutubeChannel(${JSON.stringify(e.channel_id)})'>Remove</button>
     </div>`).join('');
 }
@@ -2920,7 +2937,7 @@ async function addYoutubeChannel(index) {
 }
 
 async function removeYoutubeChannel(channelId) {
-  if (!currentProfile || !confirm('Remove this channel from the watch list?')) return;
+  if (!currentProfile || !confirm('Remove this channel from the watch list? It will not come back: automatic growth never re-adds a removed channel.')) return;
   const res = await fetch(`/api/youtube/${currentProfile}/watch/remove`, {
     method: 'POST', headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ channel_id: channelId })
