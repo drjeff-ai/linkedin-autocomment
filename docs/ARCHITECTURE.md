@@ -1800,6 +1800,71 @@ lock (409 when busy) and the daily quota stop. A run stopped part way returns
 2026-12-01, branch `r6-dashboard-youtube-publishing`;
 `tests/test_youtube_publishing_dashboard.py`.*
 
+*Series (R11, D-044, DEC-091).* **Fields.** Intake, and `youtube-series`
+(`youtube_channel.backfill`), set `series_key`, `series_name`, `part`,
+`part_total` and `pinned_comment` on each record from its current folder
+(DEC-085's lookup). A part has a `Series: <Name>, part N of M` line above the
+first `##`, and the slug before `-N-` is the key (`TH-030-tos-1-...` gives `tos`).
+`<key>-full-story` is the full story (`part = "full"`, named from its parts), and
+an overlay `series_groups` (`{"one-tip": {"name": "ONE TIP"}}`) collects slugs
+`<key>-NN`. `## Pinned comment` (also `(Jeff posts it)`) gives `pinned_comment`.
+A backfill never overwrites a pinned text already stored. **Plan order**
+(`plan_sort_key`): series blocks by their lowest part number, parts ascending,
+full story last; everything else by number.
+**Moves** (`youtube_series.move_dates`, `apply_moves`). Uploaded items move by
+`videos.update part=status`: every writable status field is kept as read,
+`private`, with the new `publishAt`. Other items move in the state only. The
+whole batch is refused before any call if a new time is under 2 hours away, an
+item is public or publishes within 2 hours (checked locally, then by
+`videos.list`), two items would share a slot, or the units (50 an update, 1 a
+read of 50, 1 identity) do not fit today. DEC-088's reserve is kept unless
+`use_reserve` is set. Moves run latest new date first. A `move_batch` is
+written to the state before the first update and cleared after the last.
+While it is pending, `move_dates` refuses, and `replan` plans from the batch's
+original dates, which finishes it (DEC-093). **Replan** (`youtube-replan`, the
+panel's "Fix order"): the future items more than 2 hours out, sorted into plan
+order over the same slots. Only the changed ones move.
+**Links** (`youtube-links`, also run by the `youtube-schedule` command after
+uploading). `[LINK FULL VIDEO]`, `[LINK PART N]` and `[LINK NEXT PART]` become
+`https://youtu.be/<id>` once the target has a video id. An uploaded item gets one
+`videos.update part=snippet` with title, description, tags and categoryId as
+the upload built them. Others, and pinned text, change in the state only.
+Upload fills what it can locally and records the rest as `unresolved_links`.
+The run stops at the comment reserve. **Guard** (`guard_links`): an uploaded
+item publishing within 3 hours, or already public, with `[LINK` still in its
+description, has those lines removed (`link_unresolved_removed`, stored on the
+record). It may use the reserve. It runs in `youtube-links` and at the start of
+every `youtube-engage` (every 15 minutes), because the 06:00 daily upload is
+too early to catch a noon video 3 hours out (DEC-093). It makes no Google call
+when nothing is due.
+**Playlists** (`youtube-playlists`): one public playlist per series or group
+with an uploaded member, titled with the series name. The id is stored in
+`youtube_state.json` `playlists[<key>]`. A stored id is used and never
+retitled. With no stored id, it finds a playlist by exact title
+(`playlists.list mine`) or creates one. It reads `playlistItems.list` first and
+inserts the missing members at `position`, after their last predecessor in
+plan order. Existing items are not reordered. A dry run calls nothing.
+**Pinned drafts** (`create_pinned_drafts`, run by `youtube-morning`). Once an
+item's time has passed and `videos.list` says `public`, its filled pinned text
+becomes one GENERATED, unapproved record keyed `pinned:<video_id>`, kind
+`pinned`. A key in the store in any state is never added again. Unresolved
+links wait; after 3 days their lines are dropped. `youtube_engage` posts an
+approved pinned record first, as a top-level comment on our video, outside
+the cap, gap and window. It does not move `next_allowed_at`, and the
+no-promotion rule is skipped for it. Dedupe finds a comment Jeff already
+posted. **Studio checklist** (panel box "Do in YouTube Studio",
+`studio_checklist`): posted pinned comments to pin and each part's
+related-video setting, each with a Studio link and a tick stored in
+`data/<p>/youtube/studio_checklist.json`. No API call.
+*Verification anchor (10.13, R11): 2026-12-12, branch `r11-youtube-series`;
+`tests/test_youtube_series.py` (real youtube.md fixtures; the 2026-12-12
+Teratoma and Top Five dates; refusals before any call; stopped batch finished
+by replan; links, reserve stop and guard; a timeline test that no path leaves
+`[LINK` on a public video; playlists create, rerun, partial, position, found by
+title; pinned drafts; checklist; dashboard routes) and
+`tests/test_youtube_pinned_engage.py`. Disabling the guard turns 2 tests red;
+ignoring series in the sort turns 2 red.*
+
 ### 10.14 Instagram through Buffer (I1, D-030, DEC-071, DEC-072)
 
 Instagram posts (images and Reels) are a Buffer channel, `channels.INSTAGRAM`,

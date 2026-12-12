@@ -341,7 +341,21 @@ for the counts.** Files on disk are derived output, never state.
   `youtube-thumbnails --profile <p> [--max N] [--dry-run]`, which refuses until
   the brand is cut over. The channel must be phone-verified in YouTube to take
   custom thumbnails. Needs Pillow (in `requirements.txt`).
-- No task or drain runs these; you run them.
+- Series (R11, docs/ARCHITECTURE.md §10.13). A `Series: <Name>, part N of M`
+  line in `youtube.md`, a `<key>-full-story` folder, or the overlay's
+  `series_groups` (`{"one-tip": {"name": "ONE TIP"}}`) makes a series.
+  `youtube-series [--dry-run]` reads the series fields from each item's folder
+  (intake does this too). `youtube-replan [--dry-run]` puts the future videos
+  in series order over the dates they already hold. `youtube-links [--dry-run]`
+  fills `[LINK FULL VIDEO]`, `[LINK PART N]` and `[LINK NEXT PART]`, and removes
+  any placeholder line still there 3 hours before a video publishes.
+  `youtube-schedule` runs it after uploading, and `youtube-engage` runs the
+  3-hour check. `youtube-playlists [--dry-run]` keeps one public playlist per
+  series. Pinned comments arrive in Review once a video is public; you pin them
+  in Studio, from the panel's "Do in YouTube Studio" box.
+- Tasks: the daily upload task runs intake, schedule and links. The Engage task
+  runs the 3-hour link check, and the Morning task drafts pinned comments.
+  Replan, playlists and thumbnails run only when you run them.
 
 ### YouTube commenting (`youtube-*`, Y1)
 - Comments as the channel on watch-list creators' videos, and replies to

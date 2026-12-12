@@ -1737,6 +1737,11 @@ header {
       <div id="ytpQuota" style="font-size:0.82rem;color:var(--text-dim);margin-bottom:0.6rem"></div>
       <div id="ytpResult" style="margin-bottom:0.6rem"></div>
       <div id="ytpAttention" class="ytp-bad" style="display:none;margin-bottom:0.6rem"></div>
+      <!-- R11: series order (with "Fix order": preview, then confirm), the
+           playlists, and what only YouTube Studio can do. Local files only,
+           except the confirmed Fix order. -->
+      <div id="ytpSeries" style="display:none;margin-bottom:0.6rem;font-size:0.82rem"></div>
+      <div id="ytpStudio" style="display:none;margin-bottom:0.6rem;font-size:0.82rem"></div>
       <div id="ytpItems" style="max-height:18rem;overflow:auto"></div>
       <details style="margin-top:0.6rem">
         <summary style="font-size:0.8rem;color:var(--text-dim);cursor:pointer">Upload log (last 10 lines)</summary>
@@ -2810,7 +2815,10 @@ function renderComments() {
 function renderYoutubeCard(c, i) {
   const key = c.key || '';
   const isReply = c.kind === 'reply';
-  const head = isReply
+  const isPinned = c.kind === 'pinned';
+  const head = isPinned
+    ? `Pinned comment for our video <strong>${esc(c.video_title || '')}</strong> (you pin it in Studio after it posts)`
+    : isReply
     ? `Reply to <strong>${esc(c.commenter || c.author || 'a viewer')}</strong>: ${esc((c.post_text || '').substring(0, 120))}`
     : `On <strong>${esc(c.channel_title || c.author || '')}</strong>: ${esc(c.video_title || '')}`;
   const promo = (c.promotion && c.promotion.length)
@@ -2825,7 +2833,7 @@ function renderYoutubeCard(c, i) {
         <textarea class="comment-edit" id="cedit-${i}" rows="3">${esc(c.comment || '')}</textarea>
         ${promo}${flags}
         <div style="display:flex;justify-content:space-between;align-items:center;margin-top:0.5rem">
-          <span class="comment-style">YouTube ${isReply ? 'reply' : 'comment'} · ${c.chars || 0} chars</span>
+          <span class="comment-style">YouTube ${isPinned ? 'pinned comment' : isReply ? 'reply' : 'comment'} · ${c.chars || 0} chars</span>
           <span class="btn-group">
             <button class="btn btn-primary btn-sm" onclick='approveComment(${JSON.stringify(key)}, ${i})'>Approve</button>
             <button class="btn btn-danger btn-sm" onclick='removeComment(${JSON.stringify(key)}, ${i})'>Remove</button>
@@ -3964,6 +3972,87 @@ function ytpPaint(d) {
       '</table>'
     : '<div style="color:var(--text-dim);font-size:0.8rem">No videos yet.</div>';
   document.getElementById('ytpLog').textContent = (d.log_tail || []).join('\n') || '(no log yet)';
+  ytpPaintSeries(d.series || {});
+}
+
+function ytpPaintSeries(s) {
+  const box = document.getElementById('ytpSeries');
+  const studio = document.getElementById('ytpStudio');
+  if (s.error) {
+    box.style.display = '';
+    box.innerHTML = '<div class="ytp-bad">Series: ' + schpEsc(s.error) + '</div>';
+    studio.style.display = 'none';
+    return;
+  }
+  const parts = [];
+  const moves = s.out_of_order || [];
+  if (moves.length || s.batch_pending) {
+    parts.push('<div class="ytp-bad"><strong>Series out of order</strong>: ' + moves.length +
+      ' video(s) would move (' + (s.move_units || 0) + ' quota units).' +
+      (s.batch_pending ? ' An earlier fix stopped part way.' : '') +
+      ' <button class="btn btn-sm" id="ytpReplanBtn" onclick="ytpReplan()">Fix order</button>' +
+      '<ul style="margin:0.3rem 0 0 1.1rem">' + moves.map(m => '<li>' + schpEsc(m.id) + ': ' +
+        schpEsc(m.from_pt) + ' → ' + schpEsc(m.to_pt) + '</li>').join('') + '</ul></div>');
+  }
+  const pl = s.playlists || {};
+  (s.series || []).forEach(x => {
+    const p = pl[x.key];
+    parts.push('<div>Series <strong>' + schpEsc(x.title) + '</strong>: ' + x.uploaded.length +
+      ' uploaded; playlist ' + (p ? schpEsc(p.title || '') + ' (' + schpEsc(p.playlist_id) + ')' : 'not made yet') + '</div>');
+  });
+  box.style.display = parts.length ? '' : 'none';
+  box.innerHTML = parts.join('');
+  const c = s.checklist || {pins: [], related: []};
+  const open = (c.pins || []).filter(x => !x.done).concat((c.related || []).filter(x => !x.done));
+  const done = (c.pins || []).concat(c.related || []).length - open.length;
+  if (!open.length && !done) { studio.style.display = 'none'; studio.innerHTML = ''; return; }
+  const tick = x => '<input type="checkbox" ' + (x.done ? 'checked ' : '') +
+    'onchange=\'ytpTick(' + JSON.stringify(x.key) + ', this.checked)\'> ';
+  const pinLines = (c.pins || []).filter(x => !x.done).map(x => '<li>' + tick(x) + 'Pin our comment on <strong>' +
+    schpEsc(x.title) + '</strong>: <a href="' + schpEsc(x.url) + '" target="_blank">open comments in Studio</a></li>');
+  const relLines = (c.related || []).filter(x => !x.done).map(x => '<li>' + tick(x) + '<strong>' +
+    schpEsc(x.title) + '</strong>: set Related video to "' + schpEsc(x.full_story_title) + '"' +
+    (x.full_story_uploaded ? '' : ' (not uploaded yet)') +
+    ' <a href="' + schpEsc(x.url) + '" target="_blank">edit in Studio</a></li>');
+  studio.style.display = '';
+  studio.innerHTML = '<strong>Do in YouTube Studio</strong>' +
+    (pinLines.length ? '<div style="margin-top:0.3rem">Pin these comments:</div><ul style="margin:0.2rem 0 0 1.1rem;list-style:none">' + pinLines.join('') + '</ul>' : '') +
+    (relLines.length ? '<div style="margin-top:0.3rem">Related video for each part:</div><ul style="margin:0.2rem 0 0 1.1rem;list-style:none">' + relLines.join('') + '</ul>' : '') +
+    (done ? '<div class="panel-subtitle">' + done + ' done.</div>' : '');
+}
+
+async function ytpTick(key, done) {
+  const profile = currentProfile;
+  await fetch(`/api/youtube/${encodeURIComponent(profile)}/publishing/checklist`, {
+    method: 'POST', headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({key: key, done: done})});
+  if (profile === currentProfile) ytpLoad();
+}
+
+async function ytpReplan() {
+  const btn = document.getElementById('ytpReplanBtn');
+  if (btn) btn.disabled = true;
+  try {
+    const plan = await ytpPost('replan', {dry_run: true});
+    if (plan.profile !== currentProfile) return;
+    if (!plan.ok) {
+      ytpSay('<div class="ytp-bad">' + schpEsc(plan.r.refused || plan.r.error || 'Cannot fix the order.') + '</div>' + ytpLines(plan.r));
+      return;
+    }
+    const m = plan.r.moves || [];
+    if (!m.length) { ytpSay('<div class="panel-subtitle">Already in order.</div>' + ytpLines(plan.r)); return; }
+    const names = m.map(x => x[0] + ': ' + (x[1] || '').slice(0, 10) + ' -> ' + x[2].slice(0, 10)).join('\n');
+    if (!confirm(`Move ${m.length} video(s) on YouTube (${plan.r.units} quota units)? They stay private until their new dates.\n\n${names}`)) return;
+    ytpSay('<div class="panel-subtitle">Moving…</div>');
+    const done = await ytpPost('replan', {confirm: true});
+    if (done.profile !== currentProfile) return;
+    const stop = done.r.stopped;
+    ytpSay((done.ok ? '<div class="ytp-ok">' : '<div class="ytp-bad">') +
+      (done.ok ? `Moved ${(done.r.moved || []).length} video(s).`
+        : stop ? `Moved ${(done.r.moved || []).length}, then stopped: ` + schpEsc(stop.error || 'stopped')
+        : schpEsc(done.r.refused || done.r.error || 'Fix order failed.')) + '</div>' + ytpLines(done.r));
+  } catch (e) { ytpSay('<div class="ytp-bad">' + schpEsc(e.message) + '</div>'); }
+  finally { ytpLoad(); }
 }
 
 function ytpSay(html) { document.getElementById('ytpResult').innerHTML = html; }

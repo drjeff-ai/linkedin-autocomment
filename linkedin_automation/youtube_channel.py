@@ -114,7 +114,10 @@ CONFIG_KEYS = {"vp_brand", "vp_root", "channel_id", "content_root",
                # validates them). Publishing never reads this key.
                "engagement",
                # V3 layout keys (DEC-069), all optional.
-               "item_prefix", "video_suffix", "metadata_format"}
+               "item_prefix", "video_suffix", "metadata_format",
+               # R11 (DEC-091): extra series with no part lines, e.g.
+               # {"one-tip": {"name": "ONE TIP"}}.
+               "series_groups"}
 REQUIRED_KEYS = ("vp_brand", "vp_root", "channel_id", "content_root",
                  "publish_time", "tz")
 QUOTA_KEYS = {"daily_limit", "upload_units", "comment_units", "thumbnail_units",
@@ -150,6 +153,8 @@ class YouTubeConfig:
     #: One suffix, or a tuple tried in order (the first file that matches wins).
     video_suffix: object = DEFAULT_VIDEO_SUFFIX
     metadata_format: object = METADATA_SHORTS_SECTION
+    #: ``((key, name), ...)`` from ``series_groups`` (R11, DEC-091(1)).
+    series_groups: tuple = ()
 
 
 def _positive_int(value, where):
@@ -224,7 +229,29 @@ def youtube_config(profile, profile_cfg=None) -> YouTubeConfig:
             where + ".quota.engage_reserve"),
         item_prefix=item_prefix, video_suffix=video_suffix,
         metadata_format=metadata_format,
+        series_groups=_series_groups(raw.get("series_groups", {}), where),
     )
+
+
+SERIES_GROUP_KEY_RE = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
+
+
+def _series_groups(raw, where):
+    """``((key, name), ...)`` from ``series_groups``. A key is lower-case
+    words joined by ``-`` (``one-tip``); each value is ``{"name": <text>}``."""
+    bad = ('%s.series_groups must be {"<key>": {"name": "<title>"}}, with keys '
+           'like "one-tip", got %r' % (where, raw))
+    if not isinstance(raw, dict):
+        raise YouTubeRefused(bad)
+    out = []
+    for key in sorted(raw):
+        val = raw[key]
+        if (not isinstance(key, str) or not SERIES_GROUP_KEY_RE.match(key)
+                or not isinstance(val, dict) or set(val) != {"name"}
+                or not isinstance(val["name"], str) or not val["name"].strip()):
+            raise YouTubeRefused(bad)
+        out.append((key, val["name"].strip()))
+    return tuple(out)
 
 
 def _layout(raw, where):
@@ -567,19 +594,26 @@ def find_item_folders(root, prefix=DEFAULT_ITEM_PREFIX):
 
 
 def read_item_folder(folder, video_suffix=DEFAULT_VIDEO_SUFFIX,
-                     metadata_format=METADATA_SHORTS_SECTION):
-    """``(fields with media_path, None)`` or ``(None, reason)`` for one folder."""
+                     metadata_format=METADATA_SHORTS_SECTION,
+                     prefix=DEFAULT_ITEM_PREFIX, series_groups=()):
+    """``(fields with media_path, None)`` or ``(None, reason)`` for one folder.
+    The series fields (R11) are included only where they apply."""
     md = os.path.join(folder, "youtube.md")
     if not os.path.isfile(md):
         return None, "no youtube.md"
     with open(md, encoding="utf-8-sig", errors="replace") as f:
-        fields, reason = metadata_fields(f.read(), metadata_format)
+        text = f.read()
+    fields, reason = metadata_fields(text, metadata_format)
     if reason:
         return None, reason
     mp4, reason = find_vertical_mp4(folder, video_suffix)
     if reason:
         return None, reason
     fields["media_path"] = mp4
+    # Only the series fields that apply: a plain item's record is unchanged.
+    fields.update({k: v for k, v in series_fields(
+        os.path.basename(os.path.normpath(folder)), text, prefix, series_groups).items()
+        if v is not None})
     return fields, None
 
 
@@ -592,6 +626,229 @@ def new_record(item_id, now, prefix=DEFAULT_ITEM_PREFIX, **fields):
            "created_at": utc_z(now), "updated_at": utc_z(now)}
     rec.update(fields)
     return rec
+
+
+# ── series (R11, D-044, DEC-091) ────────────────────────────────────────────
+#
+# A series part has a ``Series: <Name>, part N of M.`` line above the first
+# ``##`` of its youtube.md; its key is the folder slug's words before ``-N-``
+# (``TH-030-tos-1-...`` is ``tos``). A full story's slug is ``<key>-full-story``.
+# A config group (``series_groups``) collects folders whose slug starts with
+# ``<key>-NN``. These fields live on the state record; intake and
+# :func:`backfill_series` set them from the item's current folder.
+
+SERIES_FIELDS = ("series_key", "series_name", "part", "part_total")
+PART_FULL = "full"
+SERIES_LINE_RE = re.compile(r"Series:\s*([^,\n]+?)\s*,\s*part\s+(\d+)\s+of\s+(\d+)",
+                            re.IGNORECASE)
+FIRST_H2_RE = re.compile(r"^##(?!#)", re.MULTILINE)
+PINNED_HEADING_RE = re.compile(r"^##\s+Pinned comment\b.*$", re.IGNORECASE)
+FULL_STORY_SUFFIX = "-full-story"
+#: The placeholders a description or pinned comment may carry (DEC-091(3)).
+LINK_RE = re.compile(r"\[LINK (FULL VIDEO|PART (\d+)|NEXT PART)\]")
+#: Any placeholder at all, known or not: the guard's test.
+LINK_MARK = "[LINK"
+
+
+def item_slug(item_id, prefix=DEFAULT_ITEM_PREFIX):
+    """``tos-1-the-driver-doesnt-leave`` for ``TH-030-tos-1-the-driver-doesnt-leave``,
+    or None when the name is not ``<prefix>-NNN-<slug>``."""
+    m = re.match(r"^%s-\d+-(.+)$" % re.escape(prefix), item_id or "")
+    return m.group(1) if m else None
+
+
+def parse_series_line(text):
+    """``(name, part, total)`` from the first ``Series: <Name>, part N of M``
+    above the first ``##`` heading, or None."""
+    text = (text or "").replace("\r\n", "\n")
+    m = FIRST_H2_RE.search(text)
+    head = text[:m.start()] if m else text
+    s = SERIES_LINE_RE.search(head)
+    if not s:
+        return None
+    return s.group(1).strip(), int(s.group(2)), int(s.group(3))
+
+
+def parse_pinned_comment(text):
+    """The body of ``## Pinned comment`` (or ``## Pinned comment (Jeff posts
+    it)``) up to the next heading, verbatim apart from the blank lines around
+    it; None when there is no such section or it is empty."""
+    lines = (text or "").replace("\r\n", "\n").replace("\r", "\n").split("\n")
+    body, inside = [], False
+    for line in lines:
+        if PINNED_HEADING_RE.match(line):
+            if inside:
+                break
+            inside = True
+            continue
+        if inside and HEADING_RE.match(line):
+            break
+        if inside:
+            body.append(line.rstrip())
+    out = "\n".join(body).strip("\n")
+    return out or None
+
+
+def series_fields(item_id, text, prefix=DEFAULT_ITEM_PREFIX, series_groups=()):
+    """The series fields for one item from its folder name and youtube.md:
+    ``{series_key, series_name, part, part_total, pinned_comment}``, each None
+    when it does not apply. A full story's name is filled later from its parts
+    (:func:`resolve_series_names`)."""
+    out = dict.fromkeys(SERIES_FIELDS)
+    out["pinned_comment"] = parse_pinned_comment(text)
+    slug = item_slug(item_id, prefix)
+    if not slug:
+        return out
+    line = parse_series_line(text)
+    if line:
+        name, part, total = line
+        m = re.match(r"^(.+?)-%d-" % part, slug)
+        if m:
+            out.update(series_key=m.group(1), series_name=name, part=part,
+                       part_total=total)
+            return out
+    if slug.endswith(FULL_STORY_SUFFIX) and len(slug) > len(FULL_STORY_SUFFIX):
+        out.update(series_key=slug[:-len(FULL_STORY_SUFFIX)], part=PART_FULL)
+        return out
+    for key, name in series_groups:
+        m = re.match(r"^%s-(\d+)(?:-|$)" % re.escape(key), slug)
+        if m:
+            out.update(series_key=key, series_name=name, part=int(m.group(1)))
+            return out
+    return out
+
+
+def resolve_series_names(state):
+    """A full story takes its series name from its parts. A full story whose
+    key no part carries is not a series (its key is cleared). Changes records
+    in place; returns the ids changed."""
+    names = {}
+    for rec in state["items"].values():
+        if rec.get("series_key") and rec.get("part") not in (None, PART_FULL) \
+                and rec.get("series_name"):
+            names.setdefault(rec["series_key"], rec["series_name"])
+    changed = []
+    for item_id, rec in state["items"].items():
+        if rec.get("part") != PART_FULL:
+            continue
+        name = names.get(rec.get("series_key"))
+        if name is None:
+            if rec.get("series_key") is not None:
+                rec.update(dict.fromkeys(SERIES_FIELDS))
+                changed.append(item_id)
+        elif rec.get("series_name") != name:
+            rec["series_name"] = name
+            changed.append(item_id)
+    return changed
+
+
+def read_item_text(folder):
+    """The folder's youtube.md text, or None when it has none."""
+    md = os.path.join(folder, "youtube.md")
+    if not os.path.isfile(md):
+        return None
+    with open(md, encoding="utf-8-sig", errors="replace") as f:
+        return f.read()
+
+
+def backfill_series(state, cfg, now):
+    """Set the series fields on every record from its current folder (DEC-085's
+    lookup). Local only. ``pinned_comment`` is set only on a record that has
+    never had one, so text links already filled are not put back to
+    placeholders. Returns ``[(item_id, {field: value})]`` of what changed."""
+    changes = []
+    for item_id in sorted(state["items"], key=_prefix_key(cfg.item_prefix)):
+        rec = state["items"][item_id]
+        folder = current_item_folder(rec, cfg)
+        text = read_item_text(folder) if folder and os.path.isdir(folder) else None
+        if text is None:
+            continue
+        found = series_fields(item_id, text, cfg.item_prefix, cfg.series_groups)
+        diff = {k: found[k] for k in SERIES_FIELDS if rec.get(k) != found[k]
+                and not (k == "series_name" and found["part"] == PART_FULL)}
+        if "pinned_comment" not in rec and found["pinned_comment"] is not None:
+            diff["pinned_comment"] = found["pinned_comment"]
+        if diff:
+            rec.update(diff)
+            rec["updated_at"] = utc_z(now)
+            changes.append((item_id, diff))
+    for item_id in resolve_series_names(state):
+        changes.append((item_id, {"series_name": state["items"][item_id].get("series_name")}))
+    return changes
+
+
+def series_members(state):
+    """``{series_key: [record, ...]}`` for every record with a series key."""
+    out = {}
+    for rec in state["items"].values():
+        if rec.get("series_key"):
+            out.setdefault(rec["series_key"], []).append(rec)
+    return out
+
+
+def plan_sort_key(rec, state, prefix=DEFAULT_ITEM_PREFIX, _cache=None):
+    """DEC-091(2): series blocks sort by their first part's number, parts
+    ascending with the full story last; everything else by number."""
+    n = c_number(rec["id"], prefix)
+    n = n if n is not None else float("inf")
+    key = rec.get("series_key")
+    if not key:
+        return (n, "", 0, 0, n, rec["id"])
+    if _cache is not None and key in _cache:
+        block = _cache[key]
+    else:
+        nums = [c_number(r["id"], prefix) for r in state["items"].values()
+                if r.get("series_key") == key and r.get("part") != PART_FULL]
+        nums = [x for x in nums if x is not None]
+        block = min(nums) if nums else n
+        if _cache is not None:
+            _cache[key] = block
+    part = rec.get("part")
+    within = (1, 0) if part == PART_FULL else (0, part if isinstance(part, int) else 0)
+    return (block, key) + within + (n, rec["id"])
+
+
+def link_targets(state):
+    """``{series_key: {part or "full": video_id}}`` for every series member
+    YouTube has (a video id)."""
+    out = {}
+    for rec in state["items"].values():
+        if rec.get("series_key") and rec.get("video_id") and rec.get("part") is not None:
+            out.setdefault(rec["series_key"], {})[rec["part"]] = rec["video_id"]
+    return out
+
+
+def fill_placeholders(text, rec, targets):
+    """``(text, unresolved)``: each known placeholder whose target has a video
+    id replaced by ``https://youtu.be/<id>``. ``unresolved`` lists the
+    placeholders left, known or not, in order."""
+    if not text or LINK_MARK not in text:
+        return text, []
+    mine = targets.get(rec.get("series_key")) or {}
+
+    def one(m):
+        if m.group(1) == "FULL VIDEO":
+            vid = mine.get(PART_FULL)
+        elif m.group(1) == "NEXT PART":
+            part = rec.get("part")
+            vid = mine.get(part + 1) if isinstance(part, int) else None
+        else:
+            vid = mine.get(int(m.group(2)))
+        return "https://youtu.be/%s" % vid if vid else m.group(0)
+    filled = LINK_RE.sub(one, text)
+    left = re.findall(r"\[LINK[^\]\n]*\]?", filled)
+    return filled, left
+
+
+def drop_link_lines(text):
+    """``(text, dropped lines)``: every line holding a placeholder removed."""
+    keep, dropped = [], []
+    for line in (text or "").split("\n"):
+        (dropped if LINK_MARK in line else keep).append(line)
+    out = "\n".join(keep)
+    while "\n\n\n" in out:
+        out = out.replace("\n\n\n", "\n\n")
+    return out.strip(), dropped
 
 
 # ── dates ───────────────────────────────────────────────────────────────────
@@ -1089,7 +1346,8 @@ def intake(profile, dry_run=False, now=None, out=print):
                 out("  KNOWN (%s): %s" % (display_state(state["items"][item_id], now), item_id))
                 continue
             folder = os.path.join(cfg.content_root, item_id)
-            fields, reason = read_item_folder(folder, cfg.video_suffix, cfg.metadata_format)
+            fields, reason = read_item_folder(folder, cfg.video_suffix, cfg.metadata_format,
+                                              cfg.item_prefix, cfg.series_groups)
             if reason:
                 skipped.append((item_id, reason))
                 out("  SKIP (%s): %s" % (reason, item_id))
@@ -1098,14 +1356,70 @@ def intake(profile, dry_run=False, now=None, out=print):
                                                  source_folder=folder, **fields)
             new.append(item_id)
             out("  %s: %s  %r" % ("WOULD ADD" if dry_run else "ADDED", item_id, fields["title"]))
-        if new and not dry_run:
+        # R11: series fields for every record, from its current folder.
+        series = backfill_series(state, cfg, now)
+        for item_id, diff in series:
+            if item_id not in new:
+                out("  %s: %s  %s" % ("WOULD SET SERIES" if dry_run else "SERIES SET",
+                                      item_id, _series_label(state["items"][item_id])))
+        if (new or series) and not dry_run:
             save_state(profile, state)
-        summary.update(new=new, known=known, skipped=skipped)
+        summary.update(new=new, known=known, skipped=skipped,
+                       series=[i for i, _d in series])
         out("%s: %s %d, known %d, skipped %d" % (
             tag, "would add" if dry_run else "added", len(new), len(known), len(skipped)))
         return EXIT_OK, summary
 
     return _run(profile, "intake", dry_run, out, body)
+
+
+def _series_label(rec):
+    """``tos part 1 of 5 (Terms of Service)``, ``tos full story``, or ``no series``."""
+    if not rec.get("series_key"):
+        return "no series"
+    part = rec.get("part")
+    if part == PART_FULL:
+        where = "full story"
+    else:
+        where = "part %s%s" % (part, " of %s" % rec["part_total"]
+                               if rec.get("part_total") else "")
+    return "%s %s (%s)%s" % (rec["series_key"], where, rec.get("series_name") or "?",
+                             ", pinned comment" if rec.get("pinned_comment") else "")
+
+
+def backfill(profile, dry_run=False, now=None, out=print):
+    """``youtube-series``: set the series fields on every record from its
+    current folder (local only; intake does the same), then list each series
+    found with its members in plan order."""
+    now = now or datetime.now(timezone.utc)
+
+    def body(cfg, summary, tag, refuse):
+        state = load_state(profile)
+        changes = backfill_series(state, cfg, now)
+        for item_id, diff in changes:
+            out("  %s: %s  %s" % ("WOULD SET" if dry_run else "SET", item_id,
+                                  ", ".join("%s=%r" % (k, v if k != "pinned_comment"
+                                                       else bool(v))
+                                            for k, v in sorted(diff.items()))))
+        if changes and not dry_run:
+            save_state(profile, state)
+        cache = {}
+        found = {}
+        for key, members in sorted(series_members(state).items()):
+            ordered = sorted(members, key=lambda r: plan_sort_key(r, state, cfg.item_prefix,
+                                                                  cache))
+            found[key] = [r["id"] for r in ordered]
+            out("  SERIES %s (%s): %s" % (key, ordered[0].get("series_name") or "?",
+                                          ", ".join("%s[%s]" % (r["id"], r.get("part"))
+                                                    for r in ordered)))
+        pinned = sorted(i for i, r in state["items"].items() if r.get("pinned_comment"))
+        summary.update(changed=[i for i, _d in changes], series=found, pinned=pinned)
+        out("%s: %s %d record(s); %d series; %d item(s) with a pinned comment"
+            % (tag, "would change" if dry_run else "changed", len(changes), len(found),
+               len(pinned)))
+        return EXIT_OK, summary
+
+    return _run(profile, "series", dry_run, out, body)
 
 
 # ── youtube-import (V1-M) ───────────────────────────────────────────────────
@@ -1330,6 +1644,12 @@ def _upload_dated(profile, cfg, state, ledger, dated, max_uploads, now, api, out
                                   "quota": bool(reason and not problem)}
             out("  STOP: %s  (%s; left queued)" % (item_id, problem or reason))
             break
+        # R11: placeholders whose target YouTube already has are filled; the
+        # rest go up as they are (the video is private) and are recorded, for
+        # fill_links or the 3-hour guard (DEC-091(3)).
+        filled, left = fill_placeholders(rec.get("description"), rec, link_targets(state))
+        rec["description"] = filled
+        rec["unresolved_links"] = left or None
         rec.update(status=ATTEMPTING, attempt_started_at=utc_z(now), error=None,
                    updated_at=utc_z(now))
         save_state(profile, state)

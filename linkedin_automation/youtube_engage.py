@@ -51,6 +51,7 @@ from . import profile_manager as pm
 from . import publisher_lock
 from . import youtube_api
 from . import youtube_channel as yt
+from . import youtube_series as ys
 
 logger = logging.getLogger(__name__)
 
@@ -64,6 +65,10 @@ EXIT_PRODUCTION_REFUSED = yt.EXIT_PRODUCTION_REFUSED
 
 KIND_VIDEO = "video"    # a top-level comment on someone else's video
 KIND_REPLY = "reply"    # a reply under a viewer's comment on our own video
+#: Our own ``## Pinned comment`` text on our own video (R11, DEC-091(5)). Jeff
+#: approves it like any draft; it is outside the daily cap, the gap and the
+#: window, and the no-promotion rule does not apply (it is our video).
+KIND_PINNED = ys.KIND_PINNED
 
 # ── DEC-061 pins ────────────────────────────────────────────────────────────
 
@@ -515,6 +520,9 @@ def record_refusals(ledger, rec, now):
     """Every per-record pacing refusal, ``[(reason, next_allowed or None)]``."""
     yd = rec.get("youtube") or {}
     kind = yd.get("kind")
+    if kind == KIND_PINNED:
+        r = item_refusal(ledger, rec)
+        return [r] if r else []
     out = []
     for r in (cap_refusal(ledger, kind, now),
               creator_refusal(ledger, yd.get("channel_id"), now) if kind == KIND_VIDEO
@@ -614,7 +622,10 @@ def register_for(rec, cfg):
 
 
 def promotion_refusal(rec, cfg):
-    """``"promotion: ..."`` for a draft that may not go out, else None."""
+    """``"promotion: ..."`` for a draft that may not go out, else None. A
+    pinned comment is on our own video, so the rule does not apply."""
+    if (rec.get("youtube") or {}).get("kind") == KIND_PINNED:
+        return None
     reasons = promotion_refusals(rec.get("comment"), cfg, register_for(rec, cfg))
     return "%s: %s" % (REFUSE_PROMOTION, ", ".join(reasons)) if reasons else None
 
@@ -1832,6 +1843,16 @@ def engage(profile, dry_run=False, now=None, api=None, rng=None, out=print,
 
     def body(ctx):
         cfg = ctx.cfg
+        # R11: the 3-hour link guard rides here because this runs every 15
+        # minutes; the daily upload runs too early in the day to catch a
+        # noon video 3 hours out. No Google call unless a video needs it.
+        try:
+            removed = ys.guard_links(profile, dry_run=dry_run, now=now, api=api,
+                                     out=ctx.emit)
+            if removed:
+                ctx.summary["link_guard"] = removed
+        except yt.YouTubeRefused as exc:
+            ctx.emit("  LINK GUARD REFUSED: %s" % exc)
         store = load_store(profile)
         ledger = load_ledger(profile)
         if ledger.get("attempting"):
@@ -1852,6 +1873,25 @@ def engage(profile, dry_run=False, now=None, api=None, rng=None, out=print,
         if not approved:
             ctx.emit("%s: %s%s" % (ctx.tag, post_store.not_approved_message(len(refused)),
                                    "" if refused else " (no drafts)"))
+            return EXIT_OK, ctx.summary
+        # An approved pinned comment goes first: no window, gap or cap.
+        for rec in sorted((r for r in approved if kind_of(r) == KIND_PINNED),
+                          key=lambda r: r.get("reviewed_at") or ""):
+            why = record_refusals(ledger, rec, now)
+            if why:
+                for reason, _nxt in why:
+                    ctx.summary["refusals"].append("%s: %s" % (rec["key"], reason))
+                    ctx.emit("  REFUSED: %s  %s" % (rec["key"], reason))
+                continue
+            if dry_run:
+                ctx.emit("  WOULD POST: %s  (pinned) %r" % (rec["key"], rec.get("comment")))
+                ctx.emit("%s: would post 1 pinned comment on our own video" % ctx.tag)
+                ctx.summary["would_post"] = rec["key"]
+                return EXIT_OK, ctx.summary
+            return _post_one(profile, ctx, store, ledger, rec["key"], now, api, rng)
+        approved = [r for r in approved if kind_of(r) != KIND_PINNED]
+        if not approved:
+            ctx.emit("%s: 0 posted: no approved comment is allowed now" % ctx.tag)
             return EXIT_OK, ctx.summary
         blocked = window_refusal(now) or gap_refusal(ledger, now)
         if blocked:
@@ -2036,7 +2076,7 @@ def _post_one(profile, ctx, store, ledger, key, now, api, rng):
     if note:
         entry["error" if outcome == FAILED else "note"] = note
     ledger["comments"].append(entry)
-    if live:
+    if live and kind_of(rec) != KIND_PINNED:
         if kind_of(rec) == KIND_VIDEO and not ledger.get("ramp_started_at"):
             ledger["ramp_started_at"] = yt.utc_z(now)
         ledger["next_allowed_at"] = yt.utc_z(now + draw_gap(rng))
@@ -2157,6 +2197,18 @@ def morning(profile, dry_run=False, now=None, api=None, make_generator=None,
         out("%s: growth failed (%s: %s); find and draft continue"
             % (tag, type(exc).__name__, exc))
     find_code, summary["find"] = find(profile, dry_run=dry_run, now=now, api=api, out=out)
+    # R11: pinned-comment drafts for our videos that went public. Like growth,
+    # its trouble is printed and never changes morning's exit.
+    try:
+        pin_code, summary["pinned"] = ys.create_pinned_drafts(profile, dry_run=dry_run,
+                                                              now=now, api=api, out=out)
+        if pin_code != EXIT_OK:
+            out("%s: pinned drafts ended with exit %d; draft continues" % (tag, pin_code))
+    except Exception as exc:   # noqa: BLE001 - logged, and draft must still run
+        logger.exception("%s: pinned drafts failed", tag)
+        summary["pinned"] = {"error": "%s: %s" % (type(exc).__name__, exc)}
+        out("%s: pinned drafts failed (%s: %s); draft continues"
+            % (tag, type(exc).__name__, exc))
     try:
         limits, counts = morning_limits(load_ledger(profile), load_store(profile), now)
     except yt.YouTubeRefused as exc:

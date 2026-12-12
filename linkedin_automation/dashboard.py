@@ -38,6 +38,7 @@ from . import content_calendar
 from . import books as books_mod
 from . import publisher_lock
 from . import youtube_channel
+from . import youtube_series
 from . import youtube_engage
 
 load_dotenv()
@@ -1357,9 +1358,16 @@ def youtube_publishing_view(profile_name):
     """Queue, folders that need attention, quota, runway and the log tail.
     Local files only; no Google call."""
     try:
-        return jsonify(youtube_channel.publishing_view(profile_name))
+        view = youtube_channel.publishing_view(profile_name)
     except youtube_channel.YouTubeRefused as exc:
         return jsonify({"configured": False, "reason": str(exc)})
+    # R11: series order, playlists and the Studio checklist. Local only; a
+    # problem here is shown, it does not hide the rest of the panel.
+    try:
+        view["series"] = youtube_series.panel_view(profile_name)
+    except youtube_channel.YouTubeRefused as exc:
+        view["series"] = {"error": str(exc)}
+    return jsonify(view)
 
 
 @app.route('/api/youtube/<profile_name>/publishing/intake', methods=['POST'])
@@ -1390,6 +1398,40 @@ def youtube_publishing_upload(profile_name):
         uploaded=[x if isinstance(x, str) else list(x)
                   for x in summary.get("uploaded", [])],
         stopped=summary.get("stopped"))
+
+
+@app.route('/api/youtube/<profile_name>/publishing/replan', methods=['POST'])
+def youtube_publishing_replan(profile_name):
+    """"Fix order": ``youtube-replan``. ``{"dry_run": true}`` lists the moves
+    and their units and sends nothing; ``{"confirm": true}`` moves them on
+    YouTube. Neither is a 400, so a stray POST never moves a video."""
+    body = (request.json if request.is_json else None) or {}
+    dry_run = body.get("dry_run") is True
+    if not dry_run and body.get("confirm") is not True:
+        return jsonify({"error": "send {\"dry_run\": true} to preview or "
+                                 "{\"confirm\": true} to move"}), 400
+    lines = []
+    code, summary = youtube_series.replan(profile_name, dry_run=dry_run, out=lines.append)
+    return _publishing_result(code, summary, lines, dry_run=dry_run,
+                              moves=summary.get("moves", []),
+                              moved=summary.get("moved", []),
+                              units=summary.get("units"),
+                              stopped=summary.get("stopped"))
+
+
+@app.route('/api/youtube/<profile_name>/publishing/checklist', methods=['POST'])
+def youtube_publishing_checklist(profile_name):
+    """Tick a "Do in YouTube Studio" line: ``{"key": "pin:<id>" or
+    "related:<id>", "done": true|false}``. Local file only."""
+    body = (request.json if request.is_json else None) or {}
+    if not isinstance(body.get("done"), bool):
+        return jsonify({"error": "done must be true or false"}), 400
+    try:
+        youtube_channel.youtube_config(profile_name)
+        youtube_series.set_checklist(profile_name, body.get("key"), body["done"])
+    except youtube_channel.YouTubeRefused as exc:
+        return jsonify({"error": str(exc)}), 409
+    return jsonify({"ok": True})
 
 
 @app.route('/api/youtube/<profile_name>/discover', methods=['POST'])
