@@ -883,6 +883,26 @@ def test_playlists_created_in_order_with_the_full_story_last(env):
     assert summary["playlists"]["tos"]["title"] == "Terms of Service"
 
 
+def test_a_playlist_made_this_run_is_not_read(env):
+    """Live 2026-12-12: playlistItems.list on a playlist made seconds earlier
+    answered 404 playlistNotFound. A new playlist is empty; it is not read."""
+    seed(series_state()[:6])
+    api = SeriesApi(env)
+    real = api.playlist_page
+
+    def not_yet(service, playlist_id, page_token=None):
+        if playlist_id in api.playlists and not api.playlists[playlist_id]["items"]:
+            raise youtube_api.YouTubeApiError(
+                "playlistItems.list failed (HTTP 404): playlistNotFound", status=404)
+        return real(service, playlist_id, page_token)
+    api.playlist_page = not_yet
+    code, summary = ys.sync_playlists(PROFILE, now=NOW, api=api, out=env["out"])
+    assert code == 0, env["lines"]
+    pid = state()["playlists"]["tos"]["playlist_id"]
+    assert api.playlists[pid]["items"] == ["v030", "v031", "v032", "v033", "v034", "v045"]
+    assert not any(c[0] == "playlistItems.list" for c in api.calls if isinstance(c, tuple))
+
+
 def test_playlists_rerun_inserts_nothing(env):
     seed(series_state())
     api = SeriesApi(env)
@@ -914,10 +934,12 @@ def test_playlists_partial_rerun_inserts_the_missing_at_their_positions(env):
 def test_playlists_find_one_by_title_instead_of_creating(env):
     seed(series_state()[:6])
     api = SeriesApi(env)
-    api.playlists["PLOLD"] = {"title": "Terms of Service", "items": []}
+    api.playlists["PLOLD"] = {"title": "Terms of Service", "items": ["v031"]}
     ys.sync_playlists(PROFILE, now=NOW, api=api, out=env["out"])
     assert state()["playlists"]["tos"]["playlist_id"] == "PLOLD"
     assert not any(c[0] == "playlists.insert" for c in api.calls)
+    # A found playlist is read first: what it holds is not inserted again.
+    assert api.playlists["PLOLD"]["items"] == ["v030", "v031", "v032", "v033", "v034", "v045"]
 
 
 def test_playlists_dry_run_calls_nothing(env):
