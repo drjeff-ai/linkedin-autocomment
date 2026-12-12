@@ -45,6 +45,12 @@ and the channel's publisher lock; none is run by any task or drain:
                       folder (local; intake also does this)
     youtube-replan    --profile P [--dry-run]   put future videos in series
                       order over the dates they hold (R11, DEC-091)
+    youtube-move      --profile P --item ID (--extra | --bump)
+                      [--date YYYY-MM-DD|next] [--dry-run]
+                      put a topical video out: an extra at the day's extra_time,
+                      or in the day's normal slot with the queue pushed back a
+                      day (R12, DEC-092). youtube-schedule applies each queued
+                      item's `Priority: next|extra` line first.
     youtube-links     --profile P [--dry-run]   fill [LINK ...] placeholders,
                       then the 3-hour guard; youtube-schedule runs this after
                       uploading
@@ -252,6 +258,7 @@ def main():
         "youtube-intake", "youtube-schedule", "youtube-status", "youtube-import",
         "youtube-cutover", "youtube-thumbnails", "youtube-discover", "youtube-watch",
         "youtube-series", "youtube-replan", "youtube-links", "youtube-playlists",
+        "youtube-move",
         "youtube-grow", "youtube-find",
         "youtube-draft", "youtube-engage", "youtube-morning", "instagram-from-youtube"])
     ap.add_argument("--csv", help="the content calendar (schedule pass)")
@@ -313,6 +320,17 @@ def main():
                     help="youtube-engage / youtube-morning: a run from a "
                          "Windows task; refuses unless engagement.auto_run is "
                          "true for --profile")
+    ap.add_argument("--item", default=None, metavar="ID",
+                    help="youtube-move: the item to put out (e.g. TH-029-leave-at-the-scene)")
+    ap.add_argument("--extra", action="store_true",
+                    help="youtube-move: publish it as an extra at the day's extra_time; "
+                         "nothing else moves")
+    ap.add_argument("--bump", action="store_true",
+                    help="youtube-move: take the day's normal slot; that video and every "
+                         "later one move a day later")
+    ap.add_argument("--date", default="next", metavar="YYYY-MM-DD|next",
+                    help="youtube-move: the day (default next: the earliest day whose "
+                         "slot is 2 hours away)")
     ap.add_argument("--log-file", default=None,
                     help="also append this run's log to this file")
     ap.add_argument("--verbose", action="store_true")
@@ -351,9 +369,23 @@ def main():
             ap.error("--max-units must be >= 0")
         if name in ("discover", "watch", "grow", "find", "draft", "engage", "morning"):
             return _youtube_engage_command(ap, args, name, out=out)
+        if name == "move":
+            if bool(args.extra) == bool(args.bump):
+                ap.error("youtube-move needs exactly one of --extra or --bump")
+            if not args.item:
+                ap.error("youtube-move needs --item")
+            code, _s = ys.move_item(args.profile, args.item,
+                                    ys.MODE_EXTRA if args.extra else ys.MODE_BUMP,
+                                    date=args.date, dry_run=args.dry_run, out=out)
+            return code
         if name == "schedule":
+            # R12: `Priority:` lines first, so a topical video is dated and
+            # uploaded before the queue is (DEC-092(4)).
+            prio_code, _p = ys.apply_priorities(args.profile, dry_run=args.dry_run,
+                                                out=out)
             code, _s = yt.schedule(args.profile, max_uploads=args.max_uploads,
                                    dry_run=args.dry_run)
+            code = max(code, prio_code)
             # R11: the daily upload task fills links in the same command
             # (no task change); it keeps the comment reserve.
             link_code, _l = ys.fill_links(args.profile, dry_run=args.dry_run, out=out)

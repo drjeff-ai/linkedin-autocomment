@@ -1865,6 +1865,46 @@ title; pinned drafts; checklist; dashboard routes) and
 `tests/test_youtube_pinned_engage.py`. Disabling the guard turns 2 tests red;
 ignoring series in the sort turns 2 red.*
 
+*Topical videos (R12, D-045, DEC-092).* A video Jeff wants out ahead of the
+queue goes out as an **extra** (the date at the overlay's `extra_time`, default
+`"17:00"` local, beside that day's normal video; nothing else moves) or a
+**bump** (the date's normal slot, taken by the item). `youtube_series.plan_extra`
+and `plan_bump` are pure and return `(moves, target publish_at)`; `moves` are
+the others, `[(id, old, new)]`. A bump's cascade: the holder of the slot moves
+to the next normal slot, whose holder moves on, and so on until a move lands
+on a free slot, so a series block moves as a whole and a free day ends the
+chain. The item's own old slot counts as free. Extra-time items are never in
+the chain. A date whose slot is under 2 hours away refuses ("next" is the
+earliest date whose slot is 2 or more hours out; exactly 2 hours is allowed).
+`move_item` (`youtube-move --profile P --item ID (--extra | --bump)
+[--date YYYY-MM-DD|next] [--dry-run]`, the panel's "Move…") takes the channel
+lock, builds one batch of the others plus the item (latest new date first, so
+the item goes last), checks all units before any call (move units, plus the
+upload and thumbnail when the item is not up; DEC-088's reserve may be used,
+DEC-092(5)), runs `apply_moves`, then uploads a not-yet-uploaded item at its
+new date (`youtube_channel.upload_item`, shared with `schedule`), sets its
+thumbnail and runs `_fill` (which keeps the reserve). The item then carries
+`topical: {mode, at}`; `plan_replan` skips such an item and its slot, so
+"Fix order" does not put it back. A pending `move_batch` refuses a new move.
+**Priority.** `Priority: next|extra` above the first `##` of youtube.md is read
+at intake (and by intake for a known queued item that gained one) into
+`priority`; any other value is a skip with a plain reason. The
+`youtube-schedule` command runs `apply_priorities` first: each queued item with
+a priority not yet applied gets `move_item` (next is a bump, extra an extra) for
+date "next", and `priority_applied_at` records it, so it is never applied
+again. An item that cannot be moved now is held: `schedule` neither dates nor
+uploads a priority-pending item, and tomorrow's run tries again. **Dashboard:**
+`POST /api/youtube/<p>/publishing/move` `{item, mode, date, dry_run|confirm}`
+(400 unless one of the two); each queued or scheduled row has "Move…", Preview
+then Confirm; a profile switch clears the panel.
+*Verification anchor (10.13, R12): 2026-12-12, branch `r12-youtube-topical`;
+`tests/test_youtube_topical.py` (planner cases in memory incl. the DST change
+and two a day; apply order, units, refusals before any call, the reserve, the
+lock, a stopped batch; the Priority line once only; routes and the confirm
+rule; the CLI). Counting the item's own slot as held turns 2 tests red;
+dropping the priority skip in `assign_dates` turns 1 red; not using the reserve
+turns 1 red.*
+
 ### 10.14 Instagram through Buffer (I1, D-030, DEC-071, DEC-072)
 
 Instagram posts (images and Reels) are a Buffer channel, `channels.INSTAGRAM`,
