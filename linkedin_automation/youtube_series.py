@@ -100,6 +100,12 @@ class _Session:
             else self.cfg.engage_reserve
         return self.cfg.daily_limit - keep - self.used()
 
+    @property
+    def service(self):
+        """The connected, identity-checked Google service (connects once)."""
+        self._connect()
+        return self._service
+
     def cost(self, units):
         """``units`` plus the identity check if it has not run yet."""
         return units + (0 if self.connected else yt.CHANNEL_CHECK_UNITS)
@@ -352,6 +358,10 @@ def plan_replan(state, cfg, now):
     cands = []
     for item_id, rec in state["items"].items():
         if rec.get("status") == yt.ATTEMPTING or yt.display_state(rec, now) == "live":
+            continue
+        if rec.get("topical"):
+            # R12: a topical video keeps the date Jeff gave it (DEC-092); the
+            # others fill the slots around it.
             continue
         cur = yt.parse_instant(rec.get("publish_at"))
         slot = yt.parse_instant(original.get(item_id, rec.get("publish_at")))
@@ -876,3 +886,330 @@ def panel_view(profile, now=None):
                    for k, t, m in series_plan(state, cfg)],
         "checklist": studio_checklist(profile, state=state),
     }
+
+
+# ── topical videos (R12, D-045, DEC-092) ────────────────────────────────────
+#
+# Jeff drops a topical video and wants it out before the queue: either as an
+# extra on a day (``extra_time``, alongside that day's normal video), or by
+# taking a day's normal slot, which pushes the video there and every later one
+# a day later (a bump). The planners are pure; :func:`move_item` applies them
+# through :func:`apply_moves`, so every move keeps D-044's guarantees (latest
+# first, refusals before any call, a batch record for a stopped run).
+
+MODE_EXTRA = "extra"
+MODE_BUMP = "bump"
+MODES = (MODE_EXTRA, MODE_BUMP)
+NEXT = "next"
+#: ``Priority: <value>`` in youtube.md -> the mode applied (DEC-092(4)).
+PRIORITY_MODE = {"next": MODE_BUMP, "extra": MODE_EXTRA}
+#: The ``topical`` marker replan honors: such an item keeps the date it was given.
+TOPICAL_FIELD = "topical"
+
+
+def _utc(when):
+    return when.astimezone(timezone.utc)
+
+
+def extra_time(day, cfg):
+    """``day`` (a local date) at the profile's ``extra_time``."""
+    return datetime(day.year, day.month, day.day, cfg.extra_hour, cfg.extra_minute,
+                    tzinfo=cfg.tz)
+
+
+def next_normal_slot(slot, cfg):
+    """The normal slot after ``slot``: the next index of its day, else the
+    first slot of the next local day."""
+    local = slot.astimezone(cfg.tz)
+    day = local.date()
+    for index in range(cfg.per_day):
+        if _utc(yt.slot_time(day, cfg, index)) == _utc(slot):
+            if index + 1 < cfg.per_day:
+                return yt.slot_time(day, cfg, index + 1)
+            return yt.slot_time(day + timedelta(days=1), cfg, 0)
+    raise ValueError("%s is not a normal slot" % yt.utc_z(slot))
+
+
+def next_date(cfg, now, mode):
+    """"Next" (DEC-092(3)): the earliest local date whose slot for ``mode``
+    (the normal slot for a bump, the extra time for an extra) is at least 2
+    hours away."""
+    day = now.astimezone(cfg.tz).date()
+    for _ in range(366):
+        when = extra_time(day, cfg) if mode == MODE_EXTRA else yt.slot_time(day, cfg, 0)
+        if when - now >= LOCK_AHEAD:
+            return day
+        day += timedelta(days=1)
+    raise yt.YouTubeRefused("no date within a year has a slot 2 hours away")
+
+
+def resolve_date(date, cfg, now, mode):
+    """A local date from ``"next"``, ``"YYYY-MM-DD"`` or a date."""
+    if date is None or date == NEXT:
+        return next_date(cfg, now, mode)
+    if isinstance(date, datetime):
+        raise yt.YouTubeRefused("date must be a day, not a time: %r" % (date,))
+    if hasattr(date, "year") and hasattr(date, "day"):
+        return date
+    try:
+        return datetime.strptime(str(date), "%Y-%m-%d").date()
+    except ValueError:
+        raise yt.YouTubeRefused("date must be YYYY-MM-DD or 'next', got %r" % (date,))
+
+
+def _check_target(rec, now):
+    """Refuse an item that cannot be put on a new date: public, not resolved,
+    failed, or (when uploaded) publishing within 2 hours."""
+    item_id = rec["id"]
+    if rec.get("status") == yt.ATTEMPTING:
+        raise yt.YouTubeRefused("%s: its upload is not resolved" % item_id)
+    if rec.get("status") not in (yt.QUEUED, yt.UPLOADED):
+        raise yt.YouTubeRefused("%s is %s; only a queued or scheduled video can be moved"
+                                % (item_id, rec.get("status")))
+    if yt.display_state(rec, now) == "live":
+        raise yt.YouTubeRefused("%s is public" % item_id)
+    old = yt.parse_instant(rec.get("publish_at"))
+    if rec.get("video_id") and old is not None and old - now < LOCK_AHEAD:
+        raise yt.YouTubeRefused("%s publishes within 2 hours (%s)" % (item_id, yt.utc_z(old)))
+
+
+def _holders(state, skip):
+    """``{utc instant: item_id}`` for every dated item except ``skip``."""
+    held = {}
+    for item_id, rec in state["items"].items():
+        when = yt.parse_instant(rec.get("publish_at"))
+        if when is not None and item_id != skip:
+            held[_utc(when)] = item_id
+    return held
+
+
+def plan_extra(state, cfg, item_id, date, now):
+    """``([], target_iso)``: the item takes ``date`` at ``extra_time`` and
+    nothing else moves. Refuses a time under 2 hours away, or one another
+    item already holds (DEC-092(1))."""
+    rec = _target(state, item_id, now)
+    when = extra_time(resolve_date(date, cfg, now, MODE_EXTRA), cfg)
+    if when - now < LOCK_AHEAD:
+        raise yt.YouTubeRefused("%s is under 2 hours away" % yt.utc_z(when))
+    other = _holders(state, item_id).get(_utc(when))
+    if other:
+        raise yt.YouTubeRefused("%s already holds %s" % (other, yt.utc_z(when)))
+    if yt.parse_instant(rec.get("publish_at")) == _utc(when):
+        raise yt.YouTubeRefused("%s already publishes then" % item_id)
+    return [], yt.utc_z(when)
+
+
+def plan_bump(state, cfg, item_id, date, now):
+    """``(moves, target_iso)``: the item takes ``date``'s normal slot. The item
+    holding that slot moves to the next normal slot, whose holder moves on in
+    turn, until a move lands on a free slot (the last video takes the next
+    free day). The order of the others never changes, so a series block
+    shifts as a whole. The item's own old slot counts as free, so moving an
+    already-scheduled item forward closes its gap from ``date`` onward only.
+    Extra-time items are not moved. ``moves`` is ``[(id, old_iso, new_iso)]``,
+    others only (DEC-092(2))."""
+    rec = _target(state, item_id, now)
+    slot = yt.slot_time(resolve_date(date, cfg, now, MODE_BUMP), cfg, 0)
+    if slot - now < LOCK_AHEAD:
+        raise yt.YouTubeRefused("%s is under 2 hours away; nothing before that "
+                                "can be bumped onto" % yt.utc_z(slot))
+    if yt.parse_instant(rec.get("publish_at")) == _utc(slot):
+        raise yt.YouTubeRefused("%s already holds that slot" % item_id)
+    held = _holders(state, item_id)
+    moves, cur = [], slot
+    while _utc(cur) in held:
+        nxt = next_normal_slot(cur, cfg)
+        holder = held[_utc(cur)]
+        moves.append((holder, yt.utc_z(cur), yt.utc_z(nxt)))
+        cur = nxt
+    return moves, yt.utc_z(slot)
+
+
+def _target(state, item_id, now):
+    rec = state["items"].get(item_id)
+    if rec is None:
+        raise yt.YouTubeRefused("no item %s" % item_id)
+    _check_target(rec, now)
+    return rec
+
+
+def _upload_problem(rec, cfg):
+    """Why this queued item cannot be uploaded now, or None."""
+    media = yt.current_media_path(rec, cfg)
+    if not media or not os.path.isfile(media):
+        return "%s: media file missing: %s" % (rec["id"], media)
+    if not rec.get("title") or not rec.get("description"):
+        return "%s: no title or description" % rec["id"]
+    return None
+
+
+def _move_locked(profile, cfg, state, session, api, now, out, item_id, mode,
+                 date, dry_run, summary):
+    """The body of :func:`move_item`, inside a held channel lock, with a
+    session that may use the comment reserve (DEC-092(5)). Returns an exit
+    code; raises ``YouTubeRefused`` before any call or write for a refusal."""
+    if mode not in MODES:
+        raise yt.YouTubeRefused("mode must be 'extra' or 'bump', got %r" % (mode,))
+    rec = state["items"].get(item_id)
+    if rec is None:
+        raise yt.YouTubeRefused("no item %s" % item_id)
+    plan = plan_extra if mode == MODE_EXTRA else plan_bump
+    others, target = plan(state, cfg, item_id, date, now)
+    uploaded = bool(rec.get("video_id"))
+    if not uploaded:
+        problem = _upload_problem(rec, cfg)
+        if problem:
+            raise yt.YouTubeRefused(problem)
+        if cfg.vp_brand not in yt.read_marker(yt.marker_path(cfg)):
+            raise yt.YouTubeRefused("video-publisher still publishes brand %r. Run "
+                                    "youtube-cutover first." % cfg.vp_brand)
+        if not dry_run:
+            problem = yt.token_problem(profile)
+            if problem:
+                raise yt.YouTubeRefused(problem)
+    old_at = rec.get("publish_at")
+    if not uploaded:
+        # Nothing is scheduled on YouTube for it, so its old date is only a
+        # stale local one; the move starts from none. Put back unless saved.
+        rec["publish_at"] = None
+    batch = [(i, new) for i, _old, new in others] + [(item_id, target)]
+    n_up = sum(1 for i, _n in batch if state["items"][i].get("video_id"))
+    upload_units = 0 if uploaded else (cfg.upload_units + cfg.thumbnail_units
+                                       + (0 if n_up else yt.CHANNEL_CHECK_UNITS))
+    total = move_units(n_up, False) + upload_units
+    summary.update(mode=mode, target=target, total_units=total, units=total,
+                   upload=not uploaded, uploaded=[], stopped=None)
+    try:
+        if total > session.room():
+            raise OverBudget("quota: %d of %d used on %s; this needs %d units (%d "
+                             "move(s)%s) and nothing was changed" % (
+                                 session.used(), cfg.daily_limit, yt.quota_day(now),
+                                 total, len(batch), "" if uploaded else " and an upload"))
+        result = apply_moves(profile, cfg, state, batch, session, now, out,
+                             dry_run=dry_run, reason="topical %s" % mode)
+    except yt.YouTubeRefused:
+        rec["publish_at"] = old_at
+        raise
+    if dry_run:
+        rec["publish_at"] = old_at
+    summary.update(moves=result["moves"], moved=result["moved"])
+    if result["stopped"]:
+        summary["stopped"] = result["stopped"]
+        return yt.EXIT_ERROR
+    if dry_run:
+        if not uploaded:
+            out("  WOULD UPLOAD: %s  publishAt %s (%s), %d units"
+                % (item_id, target, _label(target, cfg), upload_units))
+        out("youtube-move %s [dry-run]: %d move(s), %d quota unit(s) in all (%d left "
+            "today)" % (profile, len(batch), total, session.room()))
+        return yt.EXIT_OK
+    rec = state["items"][item_id]
+    rec[TOPICAL_FIELD] = {"mode": mode, "at": yt.utc_z(now)}
+    rec["updated_at"] = yt.utc_z(now)
+    yt.save_state(profile, state)
+    if uploaded:
+        return yt.EXIT_OK
+    return _upload_topical(profile, cfg, state, session, api, now, out, item_id, summary)
+
+
+def _upload_topical(profile, cfg, state, session, api, now, out, item_id, summary):
+    """Upload the item at its new date, then its thumbnail, then fill links
+    (the comment reserve stays unspent for the links)."""
+    rec = state["items"][item_id]
+    reason = yt.quota_refusal(session.quota, yt.quota_day(now), cfg.upload_units,
+                              cfg.daily_limit)
+    try:
+        if reason:
+            raise yt.YouTubeRefused(reason)
+        service = session.service
+    except (yt.YouTubeRefused, youtube_api.YouTubeApiError) as exc:
+        summary["stopped"] = {"item": item_id, "error": str(exc)}
+        out("  STOP: %s  (%s; the moves stand, it is left queued at %s)"
+            % (item_id, exc, rec["publish_at"]))
+        return yt.EXIT_ERROR
+    result = yt.upload_item(profile, cfg, state, session.quota, item_id, service, api,
+                            now, out)
+    if result["error"]:
+        summary["stopped"] = {"item": item_id, "error": result["error"],
+                              "quota": result["quota"]}
+        out("  STOP: %s  (%s; %s)" % (item_id, result["error"], result["where"]))
+        return yt.EXIT_ERROR
+    summary["uploaded"].append((item_id, rec["video_id"], rec["publish_at"]))
+    summary["thumbnail"] = result["thumbnail"]
+    session.use_reserve = False
+    filled = _fill(profile, cfg, state, session, now, out, False)
+    summary["filled"] = filled["filled"] + filled["state_only"]
+    if filled["stopped"] and not filled["stopped"]["quota"]:
+        return yt.EXIT_ERROR
+    return yt.EXIT_OK
+
+
+def move_item(profile, item_id, mode, date=NEXT, dry_run=False, now=None, api=None,
+              out=print):
+    """``youtube-move``: put ``item_id`` out as an extra (``mode`` "extra") or
+    in a day's normal slot, pushing the queue back (``"bump"``), on ``date``
+    ("next" or ``YYYY-MM-DD``). The units are the item's upload and thumbnail
+    when it is not yet up, 50 per move on YouTube, and the reads; all must fit
+    today's quota (the comment reserve may be used, DEC-092(5)) or nothing is
+    done. A dry run lists every move and the units and calls nothing."""
+    now = now or datetime.now(timezone.utc)
+    api = api or youtube_api
+
+    def body(cfg, summary, tag, refuse):
+        state = yt.load_state(profile)
+        session = _Session(profile, cfg, api, now, use_reserve=True)
+        code = _move_locked(profile, cfg, state, session, api, now, out, item_id,
+                            mode, date, dry_run, summary)
+        if not dry_run:
+            out("%s: %s %s, moved %d, uploaded %d%s" % (
+                tag, item_id, mode, len(summary.get("moved", [])),
+                len(summary.get("uploaded", [])),
+                ", stopped" if summary.get("stopped") else ""))
+        return code, summary
+
+    return yt._run(profile, "move", dry_run, out, body)
+
+
+def apply_priorities(profile, dry_run=False, now=None, api=None, out=print):
+    """The daily run's first step (DEC-092(4)): each queued item with a
+    ``Priority:`` line not yet applied gets :func:`move_item` ("next" is a
+    bump, "extra" an extra) for date "next", once. ``priority_applied_at``
+    records it, so it is never applied again. An item that cannot be moved
+    now (quota, a stopped batch) is *held*: the normal run leaves it alone and
+    tomorrow tries again."""
+    now = now or datetime.now(timezone.utc)
+    api = api or youtube_api
+
+    def body(cfg, summary, tag, refuse):
+        state = yt.load_state(profile)
+        todo = sorted((i for i, r in state["items"].items() if yt.priority_pending(r)),
+                      key=lambda i: yt._order_key(i, prefix=cfg.item_prefix))
+        summary.update(applied=[], held=[])
+        failed = False
+        for item_id in todo:
+            rec = state["items"][item_id]
+            mode = PRIORITY_MODE[rec["priority"]]
+            session = _Session(profile, cfg, api, now, use_reserve=True)
+            one = {}
+            out("  PRIORITY %s: %s" % (rec["priority"], item_id))
+            try:
+                code = _move_locked(profile, cfg, state, session, api, now, out,
+                                    item_id, mode, NEXT, dry_run, one)
+            except yt.YouTubeRefused as exc:
+                out("  HELD: %s  Priority: %s was not applied (%s); the normal run "
+                    "leaves it alone until it is" % (item_id, rec["priority"], exc))
+                summary["held"].append((item_id, str(exc)))
+                continue
+            if code != yt.EXIT_OK:
+                failed = True
+                summary["held"].append((item_id, str((one.get("stopped") or {}).get("error"))))
+                continue
+            if not dry_run:
+                rec["priority_applied_at"] = yt.utc_z(now)
+                yt.save_state(profile, state)
+            summary["applied"].append(item_id)
+        out("%s: %s %d, held %d" % (tag, "would apply" if dry_run else "applied",
+                                    len(summary["applied"]), len(summary["held"])))
+        return (yt.EXIT_ERROR if failed else yt.EXIT_OK), summary
+
+    return yt._run(profile, "priority", dry_run, out, body)

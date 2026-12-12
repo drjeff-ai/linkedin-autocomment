@@ -8,6 +8,7 @@ review → post pipeline. Long-running browser/AI tasks run as background jobs
 """
 
 import os
+import re
 import sys
 import json
 import time
@@ -1416,6 +1417,45 @@ def youtube_publishing_replan(profile_name):
                               moves=summary.get("moves", []),
                               moved=summary.get("moved", []),
                               units=summary.get("units"),
+                              stopped=summary.get("stopped"))
+
+
+def yt_label(iso):
+    """A stored UTC time as Pacific text, ``-`` for none."""
+    return youtube_channel._local_label(iso, youtube_channel.PACIFIC) if iso else "-"
+
+
+@app.route('/api/youtube/<profile_name>/publishing/move', methods=['POST'])
+def youtube_publishing_move(profile_name):
+    """"Move...": ``youtube-move`` for ``{"item", "mode": "extra"|"bump",
+    "date": "next"|"YYYY-MM-DD"}``. ``{"dry_run": true}`` lists every move and
+    the quota units and changes nothing; ``{"confirm": true}`` applies it
+    (uploading the item first if it is not up). Neither is a 400, so a stray
+    POST never moves a video."""
+    body = (request.json if request.is_json else None) or {}
+    dry_run = body.get("dry_run") is True
+    if not dry_run and body.get("confirm") is not True:
+        return jsonify({"error": "send {\"dry_run\": true} to preview or "
+                                 "{\"confirm\": true} to move"}), 400
+    item, mode, date = body.get("item"), body.get("mode"), body.get("date", "next")
+    if not isinstance(item, str) or not item.strip():
+        return jsonify({"error": "item is required"}), 400
+    if mode not in youtube_series.MODES:
+        return jsonify({"error": "mode must be \"extra\" or \"bump\""}), 400
+    if not isinstance(date, str) or not (
+            date == youtube_series.NEXT or re.fullmatch(r"\d{4}-\d{2}-\d{2}", date)):
+        return jsonify({"error": "date must be \"next\" or YYYY-MM-DD"}), 400
+    lines = []
+    code, summary = youtube_series.move_item(profile_name, item.strip(), mode, date=date,
+                                             dry_run=dry_run, out=lines.append)
+    return _publishing_result(code, summary, lines, dry_run=dry_run,
+                              moves=summary.get("moves", []),
+                              moves_pt=[[i, yt_label(o), yt_label(n)]
+                                        for i, o, n in summary.get("moves", [])],
+                              moved=summary.get("moved", []),
+                              upload=summary.get("upload"),
+                              uploaded=[list(x) for x in summary.get("uploaded", [])],
+                              units=summary.get("total_units"),
                               stopped=summary.get("stopped"))
 
 

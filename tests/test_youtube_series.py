@@ -847,6 +847,8 @@ def test_no_path_makes_a_video_public_with_a_placeholder(env):
 def test_the_daily_schedule_command_runs_fill_links_after_schedule(monkeypatch):
     import run_scheduled_posts as rsp
     order = []
+    monkeypatch.setattr(rsp.ys, "apply_priorities",
+                        lambda p, **k: (order.append(("priority", p)), (0, {}))[1])
     monkeypatch.setattr(rsp.yt, "schedule",
                         lambda p, **k: (order.append(("schedule", p)), (0, {}))[1])
     monkeypatch.setattr(rsp.ys, "fill_links",
@@ -854,7 +856,8 @@ def test_the_daily_schedule_command_runs_fill_links_after_schedule(monkeypatch):
     monkeypatch.setattr(sys, "argv", ["run_scheduled_posts.py", "youtube-schedule",
                                       "--profile", "topfive"])
     assert rsp.main() == 0
-    assert order == [("schedule", "topfive"), ("links", "topfive")]
+    assert order == [("priority", "topfive"), ("schedule", "topfive"),
+                     ("links", "topfive")]
 
 
 # ── 5. playlists ────────────────────────────────────────────────────────────

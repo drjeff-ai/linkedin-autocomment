@@ -1742,6 +1742,9 @@ header {
            except the confirmed Fix order. -->
       <div id="ytpSeries" style="display:none;margin-bottom:0.6rem;font-size:0.82rem"></div>
       <div id="ytpStudio" style="display:none;margin-bottom:0.6rem;font-size:0.82rem"></div>
+      <!-- R12: "Move..." on a queued or scheduled video: Extra or Bump, Next or a
+           date. Preview lists every move and the quota units; only Confirm moves. -->
+      <div id="ytpMovePanel" style="margin-bottom:0.6rem"></div>
       <div id="ytpItems" style="max-height:18rem;overflow:auto"></div>
       <details style="margin-top:0.6rem">
         <summary style="font-size:0.8rem;color:var(--text-dim);cursor:pointer">Upload log (last 10 lines)</summary>
@@ -3926,6 +3929,8 @@ async function ytpLoad() {
   // Clear first: the previous profile's rows must never sit under a new header.
   card.style.display = 'none';
   document.getElementById('ytpResult').innerHTML = '';
+  document.getElementById('ytpMovePanel').innerHTML = '';
+  ytpMoveLast = null;
   let d;
   try {
     const res = await fetch(`/api/youtube/${encodeURIComponent(profile)}/publishing`);
@@ -3965,10 +3970,13 @@ function ytpPaint(d) {
   const items = d.items || [];
   document.getElementById('ytpItems').innerHTML = items.length
     ? '<table style="width:100%;font-size:0.8rem;border-collapse:collapse">' +
-      '<tr style="color:var(--text-dim);text-align:left"><th>Item</th><th>State</th><th>Publishes (PT)</th><th>Thumbnail</th></tr>' +
+      '<tr style="color:var(--text-dim);text-align:left"><th>Item</th><th>State</th><th>Publishes (PT)</th><th>Thumbnail</th><th></th></tr>' +
       items.map(i => '<tr><td>' + schpEsc(i.id) + '</td><td>' + schpEsc(i.state) +
         (i.error ? ' <span style="color:#ff8080">(' + schpEsc(i.error) + ')</span>' : '') +
-        '</td><td>' + schpEsc(i.publish_pt || '—') + '</td><td>' + schpEsc(i.thumbnail) + '</td></tr>').join('') +
+        '</td><td>' + schpEsc(i.publish_pt || '—') + '</td><td>' + schpEsc(i.thumbnail) + '</td><td>' +
+        ((i.state === 'queued' || i.state === 'scheduled')
+          ? '<button class="btn btn-sm" onclick=\'ytpMoveOpen(' + JSON.stringify(i.id) + ')\'>Move…</button>' : '') +
+        '</td></tr>').join('') +
       '</table>'
     : '<div style="color:var(--text-dim);font-size:0.8rem">No videos yet.</div>';
   document.getElementById('ytpLog').textContent = (d.log_tail || []).join('\n') || '(no log yet)';
@@ -4051,6 +4059,76 @@ async function ytpReplan() {
       (done.ok ? `Moved ${(done.r.moved || []).length} video(s).`
         : stop ? `Moved ${(done.r.moved || []).length}, then stopped: ` + schpEsc(stop.error || 'stopped')
         : schpEsc(done.r.refused || done.r.error || 'Fix order failed.')) + '</div>' + ytpLines(done.r));
+  } catch (e) { ytpSay('<div class="ytp-bad">' + schpEsc(e.message) + '</div>'); }
+  finally { ytpLoad(); }
+}
+
+let ytpMoveLast = null;
+
+function ytpMoveOpen(id) {
+  ytpMoveLast = null;
+  document.getElementById('ytpMovePanel').innerHTML =
+    '<div class="schp-card" style="padding:0.6rem 0.8rem"><strong>Move ' + schpEsc(id) + '</strong>' +
+    '<div style="margin-top:0.4rem;font-size:0.82rem">' +
+    '<label><input type="radio" name="ytpMoveMode" value="extra" checked> Extra: also publish it on that day, at the extra time. Nothing else moves.</label><br>' +
+    '<label><input type="radio" name="ytpMoveMode" value="bump"> Bump: it takes that day\'s slot, and that video and every later one move a day later.</label></div>' +
+    '<div style="margin-top:0.4rem;font-size:0.82rem">' +
+    '<label><input type="radio" name="ytpMoveWhen" value="next" checked> Next available</label> ' +
+    '<label><input type="radio" name="ytpMoveWhen" value="date"> Date: <input type="date" id="ytpMoveDate"></label></div>' +
+    '<div style="margin-top:0.5rem"><button class="btn btn-sm" id="ytpMovePreviewBtn" onclick=\'ytpMovePreview(' + JSON.stringify(id) + ')\'>Preview</button> ' +
+    '<button class="btn btn-sm" id="ytpMoveConfirmBtn" disabled onclick="ytpMoveConfirm()">Confirm</button> ' +
+    '<button class="btn btn-sm" onclick="ytpMoveClose()">Cancel</button></div>' +
+    '<div id="ytpMoveOut" style="margin-top:0.5rem"></div></div>';
+}
+
+function ytpMoveClose() {
+  ytpMoveLast = null;
+  document.getElementById('ytpMovePanel').innerHTML = '';
+}
+
+function ytpMoveChoice(id) {
+  const mode = document.querySelector('input[name="ytpMoveMode"]:checked').value;
+  const when = document.querySelector('input[name="ytpMoveWhen"]:checked').value;
+  const date = when === 'next' ? 'next' : document.getElementById('ytpMoveDate').value;
+  return {item: id, mode: mode, date: date};
+}
+
+async function ytpMovePreview(id) {
+  const choice = ytpMoveChoice(id);
+  const out = document.getElementById('ytpMoveOut');
+  const confirmBtn = document.getElementById('ytpMoveConfirmBtn');
+  confirmBtn.disabled = true;
+  ytpMoveLast = null;
+  if (!choice.date) { out.innerHTML = '<div class="ytp-bad">Pick a date, or choose Next available.</div>'; return; }
+  try {
+    const r = await ytpPost('move', Object.assign({dry_run: true}, choice));
+    if (r.profile !== currentProfile) return;
+    if (!r.ok) { out.innerHTML = '<div class="ytp-bad">' + schpEsc(r.r.refused || r.r.error || 'Cannot preview.') + '</div>'; return; }
+    const m = r.r.moves_pt || [];
+    out.innerHTML = '<div class="panel-subtitle">' + m.length + ' move(s), ' + r.r.units +
+      ' quota units in all' + (r.r.upload ? ' (includes uploading it now)' : '') + '.</div>' +
+      '<table style="font-size:0.8rem;border-collapse:collapse"><tr style="color:var(--text-dim);text-align:left"><th>Video</th><th>Now</th><th>New</th></tr>' +
+      m.map(x => '<tr><td>' + schpEsc(x[0]) + '</td><td>' + schpEsc(x[1]) + '</td><td>' + schpEsc(x[2]) + '</td></tr>').join('') + '</table>';
+    ytpMoveLast = {profile: r.profile, choice: choice, units: r.r.units, count: m.length};
+    confirmBtn.disabled = false;
+  } catch (e) { out.innerHTML = '<div class="ytp-bad">' + schpEsc(e.message) + '</div>'; }
+}
+
+async function ytpMoveConfirm() {
+  const last = ytpMoveLast;
+  if (!last || last.profile !== currentProfile) return;
+  if (!confirm(`Move ${last.count} video(s) (${last.units} quota units)? ${last.choice.item} goes out ${last.choice.mode === 'extra' ? 'as an extra' : 'in the normal slot'}, ${last.choice.date === 'next' ? 'next available' : 'on ' + last.choice.date}.`)) return;
+  document.getElementById('ytpMoveConfirmBtn').disabled = true;
+  ytpSay('<div class="panel-subtitle">Moving…</div>');
+  try {
+    const done = await ytpPost('move', Object.assign({confirm: true}, last.choice));
+    if (done.profile !== currentProfile) return;
+    const stop = done.r.stopped;
+    ytpSay((done.ok ? '<div class="ytp-ok">' : '<div class="ytp-bad">') +
+      (done.ok ? `Done: ${(done.r.moved || []).length} move(s), ${(done.r.uploaded || []).length} upload(s).`
+        : stop ? `Moved ${(done.r.moved || []).length}, then stopped: ` + schpEsc(stop.error || 'stopped')
+        : schpEsc(done.r.refused || done.r.error || 'Move failed.')) + '</div>' + ytpLines(done.r));
+    ytpMoveClose();
   } catch (e) { ytpSay('<div class="ytp-bad">' + schpEsc(e.message) + '</div>'); }
   finally { ytpLoad(); }
 }

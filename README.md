@@ -353,6 +353,15 @@ for the counts.** Files on disk are derived output, never state.
   3-hour check. `youtube-playlists [--dry-run]` keeps one public playlist per
   series. Pinned comments arrive in Review once a video is public; you pin them
   in Studio, from the panel's "Do in YouTube Studio" box.
+- Topical videos (R12, docs/ARCHITECTURE.md §10.13). To put one out ahead of
+  the queue, drop its folder in Drive, then press "Move…" on it in the
+  dashboard (Extra or Bump, Next or a date; Preview, then Confirm), or add a
+  `Priority: next` (bump) or `Priority: extra` line above the first `##` of its
+  `youtube.md`, and the daily run does it once. From the command line:
+  `youtube-move --profile P --item ID (--extra | --bump) [--date YYYY-MM-DD|next]
+  [--dry-run]`. An extra goes out the same day at the overlay's `extra_time`
+  (default `"17:00"`) and nothing else moves; a bump takes the day's normal slot
+  and moves that video and every later one a day later.
 - Tasks: the daily upload task runs intake, schedule and links. The Engage task
   runs the 3-hour link check, and the Morning task drafts pinned comments.
   Replan, playlists and thumbnails run only when you run them.

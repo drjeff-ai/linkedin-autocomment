@@ -117,13 +117,17 @@ CONFIG_KEYS = {"vp_brand", "vp_root", "channel_id", "content_root",
                "item_prefix", "video_suffix", "metadata_format",
                # R11 (DEC-091): extra series with no part lines, e.g.
                # {"one-tip": {"name": "ONE TIP"}}.
-               "series_groups"}
+               "series_groups",
+               # R12 (DEC-092): the time of day an "extra" topical video goes out.
+               "extra_time"}
 REQUIRED_KEYS = ("vp_brand", "vp_root", "channel_id", "content_root",
                  "publish_time", "tz")
 QUOTA_KEYS = {"daily_limit", "upload_units", "comment_units", "thumbnail_units",
               "engage_reserve"}
 #: Units `schedule` leaves unspent each day so comment runs can still run (DEC-088).
 DEFAULT_ENGAGE_RESERVE = 1500
+#: Local time an "extra" topical video publishes (DEC-092(1)).
+DEFAULT_EXTRA_TIME = "17:00"
 
 
 class YouTubeRefused(RuntimeError):
@@ -155,6 +159,9 @@ class YouTubeConfig:
     metadata_format: object = METADATA_SHORTS_SECTION
     #: ``((key, name), ...)`` from ``series_groups`` (R11, DEC-091(1)).
     series_groups: tuple = ()
+    #: Local time of day of an "extra" topical video (R12, DEC-092(1)).
+    extra_hour: int = 17
+    extra_minute: int = 0
 
 
 def _positive_int(value, where):
@@ -206,6 +213,10 @@ def youtube_config(profile, profile_cfg=None) -> YouTubeConfig:
         raise YouTubeRefused("%s.quota takes only %s"
                              % (where, ", ".join(sorted(QUOTA_KEYS))))
     item_prefix, video_suffix, metadata_format = _layout(raw, where)
+    extra = raw.get("extra_time", DEFAULT_EXTRA_TIME)
+    em = re.fullmatch(r"(\d{1,2}):(\d{2})", extra.strip()) if isinstance(extra, str) else None
+    if not em or int(em.group(1)) > 23 or int(em.group(2)) > 59:
+        raise YouTubeRefused("%s.extra_time must be HH:MM, got %r" % (where, extra))
     return YouTubeConfig(
         profile=profile,
         vp_brand=raw["vp_brand"].strip(),
@@ -230,6 +241,7 @@ def youtube_config(profile, profile_cfg=None) -> YouTubeConfig:
         item_prefix=item_prefix, video_suffix=video_suffix,
         metadata_format=metadata_format,
         series_groups=_series_groups(raw.get("series_groups", {}), where),
+        extra_hour=int(em.group(1)), extra_minute=int(em.group(2)),
     )
 
 
@@ -610,6 +622,11 @@ def read_item_folder(folder, video_suffix=DEFAULT_VIDEO_SUFFIX,
     if reason:
         return None, reason
     fields["media_path"] = mp4
+    priority, reason = parse_priority(text)
+    if reason:
+        return None, reason
+    if priority:
+        fields["priority"] = priority
     # Only the series fields that apply: a plain item's record is unchanged.
     fields.update({k: v for k, v in series_fields(
         os.path.basename(os.path.normpath(folder)), text, prefix, series_groups).items()
@@ -687,6 +704,29 @@ def parse_pinned_comment(text):
             body.append(line.rstrip())
     out = "\n".join(body).strip("\n")
     return out or None
+
+
+#: ``Priority: next`` / ``Priority: extra`` above the first ``##`` (R12, DEC-092(4)).
+PRIORITIES = ("next", "extra")
+PRIORITY_LINE_RE = re.compile(r"^[ \t]*Priority:[ \t]*(.*?)[ \t]*$",
+                              re.IGNORECASE | re.MULTILINE)
+
+
+def parse_priority(text):
+    """``(value, None)``, ``(None, None)`` when there is no Priority line, or
+    ``(None, reason)`` for any other value. The first Priority line above the
+    first ``##`` heading counts; the value is case-insensitive."""
+    text = (text or "").replace("\r\n", "\n")
+    m = FIRST_H2_RE.search(text)
+    head = text[:m.start()] if m else text
+    line = PRIORITY_LINE_RE.search(head)
+    if not line:
+        return None, None
+    value = line.group(1).strip().lower()
+    if value in PRIORITIES:
+        return value, None
+    return None, ("bad Priority line %r: it must be 'Priority: next' or "
+                  "'Priority: extra'" % line.group(1).strip())
 
 
 def series_fields(item_id, text, prefix=DEFAULT_ITEM_PREFIX, series_groups=()):
@@ -881,7 +921,8 @@ def assign_dates(state, cfg, now):
     taken = {parse_instant(r.get("publish_at")) for r in state["items"].values()
              if r.get("publish_at")}
     todo = sorted((i for i, r in state["items"].items()
-                   if r.get("status") == QUEUED and not r.get("publish_at")),
+                   if r.get("status") == QUEUED and not r.get("publish_at")
+                   and not priority_pending(r)),
                   key=_prefix_key(cfg.item_prefix))
     assigned = []
     day = now.astimezone(cfg.tz).date()
@@ -1339,11 +1380,13 @@ def intake(profile, dry_run=False, now=None, out=print):
         names, messages = find_item_folders(cfg.content_root, cfg.item_prefix)
         for m in messages:
             out("  " + m)
-        new, known, skipped = [], [], []
+        new, known, skipped, prioritized = [], [], [], []
         for item_id in names:
             if item_id in state["items"]:
                 known.append(item_id)
                 out("  KNOWN (%s): %s" % (display_state(state["items"][item_id], now), item_id))
+                if _pick_up_priority(state["items"][item_id], cfg, out, dry_run):
+                    prioritized.append(item_id)
                 continue
             folder = os.path.join(cfg.content_root, item_id)
             fields, reason = read_item_folder(folder, cfg.video_suffix, cfg.metadata_format,
@@ -1362,15 +1405,48 @@ def intake(profile, dry_run=False, now=None, out=print):
             if item_id not in new:
                 out("  %s: %s  %s" % ("WOULD SET SERIES" if dry_run else "SERIES SET",
                                       item_id, _series_label(state["items"][item_id])))
-        if (new or series) and not dry_run:
+        if (new or series or prioritized) and not dry_run:
             save_state(profile, state)
         summary.update(new=new, known=known, skipped=skipped,
-                       series=[i for i, _d in series])
+                       series=[i for i, _d in series], prioritized=prioritized)
         out("%s: %s %d, known %d, skipped %d" % (
             tag, "would add" if dry_run else "added", len(new), len(known), len(skipped)))
         return EXIT_OK, summary
 
     return _run(profile, "intake", dry_run, out, body)
+
+
+def priority_pending(rec):
+    """A queued item with a ``Priority:`` line the daily run has not yet
+    applied (DEC-092(4)). The normal schedule leaves it alone until then."""
+    return (rec.get("status") == QUEUED and rec.get("priority") in PRIORITIES
+            and not rec.get("priority_applied_at"))
+
+
+def _pick_up_priority(rec, cfg, out, dry_run):
+    """A known, queued item whose youtube.md gained a valid ``Priority:`` line
+    since intake takes it, once. Returns True when it was set (or would be)."""
+    if (rec.get("status") != QUEUED or rec.get("priority")
+            or rec.get("priority_applied_at") or not rec.get("source_folder")):
+        return False
+    folder = os.path.join(cfg.content_root, rec["id"])
+    if not os.path.isdir(folder):
+        folder = rec["source_folder"]
+    md = os.path.join(folder, "youtube.md")
+    if not os.path.isfile(md):
+        return False
+    with open(md, encoding="utf-8-sig", errors="replace") as f:
+        value, reason = parse_priority(f.read())
+    if reason:
+        out("  SKIP PRIORITY (%s): %s" % (reason, rec["id"]))
+        return False
+    if not value:
+        return False
+    out("  %s: %s  Priority: %s" % ("WOULD SET PRIORITY" if dry_run else "PRIORITY SET",
+                                    rec["id"], value))
+    if not dry_run:
+        rec["priority"] = value
+    return True
 
 
 def _series_label(rec):
@@ -1554,7 +1630,8 @@ def schedule(profile, max_uploads=None, dry_run=False, now=None, api=None, out=p
         if assigned and not dry_run:
             save_state(profile, state)
         dated = sorted((i for i, r in state["items"].items()
-                        if r.get("status") == QUEUED and r.get("publish_at")),
+                        if r.get("status") == QUEUED and r.get("publish_at")
+                        and not priority_pending(r)),
                        key=lambda i: (state["items"][i]["publish_at"],
                                       _order_key(i, prefix=cfg.item_prefix)))
         summary.update(dated=assigned, uploaded=[], skipped=[], stopped=None, remaining=[],
@@ -1644,51 +1721,65 @@ def _upload_dated(profile, cfg, state, ledger, dated, max_uploads, now, api, out
                                   "quota": bool(reason and not problem)}
             out("  STOP: %s  (%s; left queued)" % (item_id, problem or reason))
             break
-        # R11: placeholders whose target YouTube already has are filled; the
-        # rest go up as they are (the video is private) and are recorded, for
-        # fill_links or the 3-hour guard (DEC-091(3)).
-        filled, left = fill_placeholders(rec.get("description"), rec, link_targets(state))
-        rec["description"] = filled
-        rec["unresolved_links"] = left or None
-        rec.update(status=ATTEMPTING, attempt_started_at=utc_z(now), error=None,
-                   updated_at=utc_z(now))
-        save_state(profile, state)
-        charge(profile, ledger, now, cfg.upload_units, "videos.insert", item_id)
-        log_paid_call("videos.insert resumable %s, %d quota units, publishAt=%s"
-                      % (item_id, cfg.upload_units, rec["publish_at"]), now=now)
-        out("  UPLOADING: %s" % item_id)
-        try:
-            video_id = api.upload(service, media, build_upload_body(rec, cfg))
-        except youtube_api.YouTubeApiError as exc:
-            if exc.quota:
-                # Google refused before creating anything.
-                rec.update(status=QUEUED, attempt_started_at=None,
-                           error="quota: %s" % exc)
-                where = "left queued"
-            else:
-                rec["error"] = str(exc)
-                where = "left attempting: check Studio before the next run"
-            rec["updated_at"] = utc_z(now)
-            save_state(profile, state)
+        result = upload_item(profile, cfg, state, ledger, item_id, service, api, now, out)
+        if result["error"]:
             summary["remaining"] = todo[idx + 1:] + summary["remaining"]
-            summary["stopped"] = {"item": item_id, "error": str(exc), "quota": exc.quota}
-            out("  STOP: %s  (%s; %s)" % (item_id, exc, where))
+            summary["stopped"] = {"item": item_id, "error": result["error"],
+                                  "quota": result["quota"]}
+            out("  STOP: %s  (%s; %s)" % (item_id, result["error"], result["where"]))
             break
-        rec.update(status=UPLOADED, video_id=video_id, uploaded_at=utc_z(now),
-                   attempt_started_at=None, error=None, updated_at=utc_z(now))
-        save_state(profile, state)
-        summary["uploaded"].append((item_id, video_id, rec["publish_at"]))
-        out("  UPLOADED: %s  video_id=%s  publishAt=%s (%s)"
-            % (item_id, video_id, rec["publish_at"], _local_label(rec["publish_at"], cfg.tz)))
-        # V2: the upload is already recorded; whatever happens here, it stands.
-        outcome = set_item_thumbnail(profile, cfg, ledger, rec, service, api, now)
-        save_state(profile, state)
-        summary.setdefault("thumbnails", []).append((item_id, outcome))
-        out("  THUMBNAIL: %s  %s" % (item_id, thumbnail_label(rec)))
+        summary["uploaded"].append((item_id, rec["video_id"], rec["publish_at"]))
+        summary.setdefault("thumbnails", []).append((item_id, result["thumbnail"]))
     out("%s: uploaded %d, skipped %d, left queued %d%s" % (
         tag, len(summary["uploaded"]), len(summary["skipped"]), len(summary["remaining"]),
         ", stopped" if summary["stopped"] else ""))
     return (EXIT_ERROR if summary["stopped"] else EXIT_OK), summary
+
+
+def upload_item(profile, cfg, state, ledger, item_id, service, api, now, out):
+    """Upload one dated, queued item private with its ``publishAt``, record it,
+    then set its thumbnail. No retry. Returns ``{"error", "quota", "where",
+    "thumbnail"}``: ``error`` is None when the video is up (the record is then
+    ``uploaded``, and whatever the thumbnail does, the upload stands).
+    The caller has checked the media, the text and the quota."""
+    rec = state["items"][item_id]
+    media = current_media_path(rec, cfg)
+    # R11: placeholders whose target YouTube already has are filled; the
+    # rest go up as they are (the video is private) and are recorded, for
+    # fill_links or the 3-hour guard (DEC-091(3)).
+    filled, left = fill_placeholders(rec.get("description"), rec, link_targets(state))
+    rec["description"] = filled
+    rec["unresolved_links"] = left or None
+    rec.update(status=ATTEMPTING, attempt_started_at=utc_z(now), error=None,
+               updated_at=utc_z(now))
+    save_state(profile, state)
+    charge(profile, ledger, now, cfg.upload_units, "videos.insert", item_id)
+    log_paid_call("videos.insert resumable %s, %d quota units, publishAt=%s"
+                  % (item_id, cfg.upload_units, rec["publish_at"]), now=now)
+    out("  UPLOADING: %s" % item_id)
+    try:
+        video_id = api.upload(service, media, build_upload_body(rec, cfg))
+    except youtube_api.YouTubeApiError as exc:
+        if exc.quota:
+            # Google refused before creating anything.
+            rec.update(status=QUEUED, attempt_started_at=None, error="quota: %s" % exc)
+            where = "left queued"
+        else:
+            rec["error"] = str(exc)
+            where = "left attempting: check Studio before the next run"
+        rec["updated_at"] = utc_z(now)
+        save_state(profile, state)
+        return {"error": str(exc), "quota": exc.quota, "where": where, "thumbnail": None}
+    rec.update(status=UPLOADED, video_id=video_id, uploaded_at=utc_z(now),
+               attempt_started_at=None, error=None, updated_at=utc_z(now))
+    save_state(profile, state)
+    out("  UPLOADED: %s  video_id=%s  publishAt=%s (%s)"
+        % (item_id, video_id, rec["publish_at"], _local_label(rec["publish_at"], cfg.tz)))
+    # V2: the upload is already recorded; whatever happens here, it stands.
+    outcome = set_item_thumbnail(profile, cfg, ledger, rec, service, api, now)
+    save_state(profile, state)
+    out("  THUMBNAIL: %s  %s" % (item_id, thumbnail_label(rec)))
+    return {"error": None, "quota": False, "where": None, "thumbnail": outcome}
 
 
 # ── thumbnails (V2, D-028, DEC-068) ─────────────────────────────────────────
@@ -1981,6 +2072,9 @@ def plain_skip_reason(reason):
         return "More than one matching video file (%s)." % r
     if r.startswith("no YouTube Shorts section"):
         return "youtube.md has no YouTube Shorts section."
+    if r.startswith("bad Priority line"):
+        return ("youtube.md has a Priority line that is not 'Priority: next' or "
+                "'Priority: extra' (%s)." % r[len("bad Priority line "):].split(":")[0])
     return "youtube.md needs fixing: %s." % r if r else "Unknown reason."
 
 
@@ -2015,6 +2109,10 @@ def publishing_view(profile, now=None):
             "video_id": rec.get("video_id"),
             "thumbnail": thumbnail_label(rec),
             "error": rec.get("error"),
+            # R12: a Priority line waiting for the daily run, or how a topical
+            # video was placed.
+            "priority": rec.get("priority") if priority_pending(rec) else None,
+            "topical": (rec.get("topical") or {}).get("mode"),
         })
     items.sort(key=lambda r: (r["publish_at"] or "~",
                               _order_key(r["id"], prefix=cfg.item_prefix)))
