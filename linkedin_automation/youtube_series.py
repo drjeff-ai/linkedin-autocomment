@@ -1,0 +1,875 @@
+"""YouTube series: order, links, playlists, pinned comments (R11, D-044, DEC-091).
+
+The series fields themselves (``series_key``, ``series_name``, ``part``,
+``part_total``, ``pinned_comment``) are parsed at intake and backfilled by
+:func:`youtube_channel.backfill_series`. This module acts on them:
+
+* :func:`move_dates` is the date-move primitive (D-045 reuses it). It changes
+  ``publish_at`` on YouTube (``videos.update part=status``) for uploaded items
+  and in the state for the rest, latest new date first. Every refusal happens
+  before any call. A batch is written to the state before the first update and
+  cleared when the last one lands, so a run that stops part way can be
+  finished by :func:`replan`, which plans from the batch's original dates.
+* :func:`replan` puts the future, not-yet-public items in plan order
+  (DEC-091(2)) over the same slots they already hold, and moves only the
+  items whose date changes.
+* :func:`fill_links` fills ``[LINK FULL VIDEO]``, ``[LINK PART N]`` and
+  ``[LINK NEXT PART]`` once the target has a video id, then runs
+  :func:`guard_links`: a placeholder still in an uploaded video's description
+  3 hours before it publishes has its line removed (``link_unresolved_removed``).
+* :func:`sync_playlists` keeps one public playlist per series or group.
+* :func:`create_pinned_drafts` turns a public video's ``## Pinned comment``
+  into an unapproved draft in the YouTube store, kind ``pinned``. Jeff
+  approves it in Review; ``youtube_engage`` posts it.
+* :func:`studio_checklist` lists what only YouTube Studio can do: pin the
+  posted comments, and set each part's related video to its full story.
+
+Every Google call is charged to the quota ledger and logged to the paid-call
+ledger before it is made, and none is retried.
+"""
+
+import logging
+import math
+import os
+from datetime import datetime, timedelta, timezone
+
+from . import platforms
+from . import post_store
+from . import youtube_api
+from . import youtube_channel as yt
+
+logger = logging.getLogger(__name__)
+
+#: No item publishing sooner than this moves, and no item moves to a time
+#: sooner than this (DEC-091(2)).
+LOCK_AHEAD = timedelta(hours=2)
+#: A placeholder still unresolved this close to publishing loses its line.
+GUARD_AHEAD = timedelta(hours=3)
+#: A pinned draft waits this long after publish for its links, then drops them.
+PINNED_WAIT = timedelta(days=3)
+
+UPDATE_UNITS = 50       # videos.update
+INSERT_UNITS = 50       # playlists.insert, playlistItems.insert
+LIST_UNITS = 1          # videos.list, playlists.list, playlistItems.list
+READ_BATCH = 50         # ids per videos.list
+
+#: Every status field ``videos.update`` writes. The rest are read-only.
+WRITABLE_STATUS = ("privacyStatus", "publishAt", "license", "embeddable",
+                   "publicStatsViewable", "selfDeclaredMadeForKids",
+                   "containsSyntheticMedia")
+
+KIND_PINNED = "pinned"
+PINNED_PREFIX = "pinned:"
+REASON_LINK_REMOVED = "link_unresolved_removed"
+CHECKLIST_NAME = "studio_checklist.json"
+STUDIO_URL = "https://studio.youtube.com/video/%s/%s"
+
+
+class OverBudget(yt.YouTubeRefused):
+    """The next call would cross the day's limit (or the comment reserve)."""
+
+
+# ── the Google session ──────────────────────────────────────────────────────
+
+class _Session:
+    """One run's Google session for the channel: built on the first call,
+    identity-checked (``channels.list mine``, 1 unit) before anything else,
+    and every call charged to both ledgers first.
+
+    ``use_reserve`` False keeps DEC-088's comment reserve unspent."""
+
+    def __init__(self, profile, cfg, api, now, use_reserve=False):
+        self.profile = profile
+        self.cfg = cfg
+        self.api = api
+        self.now = now
+        self.use_reserve = use_reserve
+        self.quota = yt.load_quota(profile)
+        self._service = None
+
+    @property
+    def connected(self):
+        return self._service is not None
+
+    def used(self):
+        return yt.quota_used(self.quota, yt.quota_day(self.now))
+
+    def room(self, use_reserve=None):
+        """Units this session may still spend today."""
+        keep = 0 if (self.use_reserve if use_reserve is None else use_reserve) \
+            else self.cfg.engage_reserve
+        return self.cfg.daily_limit - keep - self.used()
+
+    def cost(self, units):
+        """``units`` plus the identity check if it has not run yet."""
+        return units + (0 if self.connected else yt.CHANNEL_CHECK_UNITS)
+
+    def can(self, units, use_reserve=None):
+        return self.cost(units) <= self.room(use_reserve)
+
+    def _connect(self):
+        if self._service is not None:
+            return
+        problem = yt.token_problem(self.profile)
+        if problem:
+            raise yt.YouTubeRefused(problem)
+        service, found = yt._connect(self.profile, self.cfg, self.quota, self.now, self.api)
+        if found != self.cfg.channel_id:
+            raise yt.YouTubeRefused("the token answers for channel %s, not the "
+                                    "configured %s; nothing was changed"
+                                    % (found, self.cfg.channel_id))
+        self._service = service
+
+    def call(self, units, op, item, fn, *args, use_reserve=None):
+        if not self.can(units, use_reserve):
+            raise OverBudget("quota: %d of %d used on %s; %s needs %d more and would "
+                             "pass %s" % (self.used(), self.cfg.daily_limit,
+                                          yt.quota_day(self.now), op, self.cost(units),
+                                          "the daily limit"
+                                          if (use_reserve or self.use_reserve)
+                                          else "the %d kept for comments"
+                                          % self.cfg.engage_reserve))
+        self._connect()
+        yt.charge(self.profile, self.quota, self.now, units, op, item)
+        yt.log_paid_call("%s%s, %d quota units" % (op, " " + item if item else "", units),
+                         now=self.now)
+        return fn(self._service, *args)
+
+
+def _read_statuses(session, ids, use_reserve=None):
+    """``{video_id: status}`` for ``ids``, 50 to a ``videos.list`` (1 unit each)."""
+    found = {}
+    for i in range(0, len(ids), READ_BATCH):
+        chunk = ids[i:i + READ_BATCH]
+        found.update(session.call(LIST_UNITS, "videos.list status", None,
+                                  session.api.video_statuses, chunk,
+                                  use_reserve=use_reserve))
+    return found
+
+
+def _label(iso, cfg):
+    return yt._local_label(iso, cfg.tz)
+
+
+# ── move_dates (the primitive D-045 reuses) ─────────────────────────────────
+
+def move_units(n_uploaded, connected=False):
+    """Units for moving ``n_uploaded`` uploaded items: the identity check, one
+    ``videos.list`` per 50, and one ``videos.update`` each. Zero for none."""
+    if not n_uploaded:
+        return 0
+    return ((0 if connected else yt.CHANNEL_CHECK_UNITS)
+            + math.ceil(n_uploaded / READ_BATCH) * LIST_UNITS
+            + n_uploaded * UPDATE_UNITS)
+
+
+def check_moves(state, moves, now, session=None, cfg=None):
+    """``[(item_id, old_iso, new_iso)]`` for ``moves`` (``[(item_id,
+    publish_at)]``), or raises :class:`youtube_channel.YouTubeRefused` naming
+    the first problem. Local checks only; nothing is called."""
+    if not moves:
+        return []
+    seen, out = set(), []
+    for item_id, new in moves:
+        if item_id in seen:
+            raise yt.YouTubeRefused("%s is moved twice in one batch" % item_id)
+        seen.add(item_id)
+        rec = state["items"].get(item_id)
+        if rec is None:
+            raise yt.YouTubeRefused("no item %s" % item_id)
+        try:
+            when = yt.parse_instant(new)
+            old = yt.parse_instant(rec.get("publish_at"))
+        except ValueError as exc:
+            raise yt.YouTubeRefused("%s: bad publish_at: %s" % (item_id, exc))
+        if when is None:
+            raise yt.YouTubeRefused("%s: no new publish_at" % item_id)
+        if when - now < LOCK_AHEAD:
+            raise yt.YouTubeRefused("%s: the new time %s is under 2 hours away"
+                                    % (item_id, yt.utc_z(when)))
+        if rec.get("status") == yt.ATTEMPTING:
+            raise yt.YouTubeRefused("%s: its upload is not resolved" % item_id)
+        if yt.display_state(rec, now) == "live":
+            raise yt.YouTubeRefused("%s is public" % item_id)
+        if old is not None and old - now < LOCK_AHEAD:
+            raise yt.YouTubeRefused("%s publishes within 2 hours (%s)"
+                                    % (item_id, yt.utc_z(old)))
+        out.append((item_id, rec.get("publish_at"), yt.utc_z(when)))
+    final = {}
+    moved = {i: new for i, _old, new in out}
+    for item_id, rec in state["items"].items():
+        iso = moved.get(item_id, rec.get("publish_at"))
+        when = yt.parse_instant(iso) if iso else None
+        if when is None:
+            continue
+        other = final.get(when)
+        if other is not None:
+            raise yt.YouTubeRefused("%s and %s would share the slot %s"
+                                    % (other, item_id, yt.utc_z(when)))
+        final[when] = item_id
+    if session is not None:
+        n_up = sum(1 for i, _o, _n in out if state["items"][i].get("video_id"))
+        units = move_units(n_up, session.connected)
+        if units > session.room():
+            raise OverBudget("quota: the batch needs %d units and %d are left today "
+                             "(%d of %d used%s); nothing was moved"
+                             % (units, max(session.room(), 0), session.used(),
+                                session.cfg.daily_limit,
+                                "" if session.use_reserve else
+                                ", %d kept for comments" % session.cfg.engage_reserve))
+    return out
+
+
+def _status_body(current, new_iso):
+    """The full writable status, as read, with ``private`` and the new time."""
+    body = {k: current[k] for k in WRITABLE_STATUS if k in current}
+    body["privacyStatus"] = "private"
+    body["publishAt"] = new_iso
+    if "selfDeclaredMadeForKids" not in body:
+        kids = current.get("madeForKids")
+        body["selfDeclaredMadeForKids"] = kids if isinstance(kids, bool) else False
+    return body
+
+
+def apply_moves(profile, cfg, state, moves, session, now, out, dry_run=False,
+                reason="move", replace_batch=False):
+    """Move ``moves`` (``[(item_id, publish_at)]``) inside a held channel lock.
+    Returns a summary dict; raises ``YouTubeRefused`` for a refusal, which
+    always comes before any call or write."""
+    pending = state.get("move_batch")
+    if pending and not replace_batch:
+        left = sum(1 for m in pending.get("moves", []) if not m.get("done"))
+        raise yt.YouTubeRefused("an earlier move batch stopped part way (%d move(s) not "
+                                "made); run youtube-replan to finish it" % left)
+    checked = check_moves(state, moves, now, session=session)
+    up = [i for i, _o, _n in checked if state["items"][i].get("video_id")]
+    units = move_units(len(up), session.connected)
+    summary = {"moves": [list(x) for x in checked], "units": units, "moved": [],
+               "stopped": None}
+    order = sorted(checked, key=lambda x: x[2], reverse=True)
+    for item_id, old, new in order:
+        out("  %s: %s  %s -> %s%s" % (
+            "WOULD MOVE" if dry_run else "MOVE", item_id, _label(old, cfg),
+            _label(new, cfg), "" if state["items"][item_id].get("video_id")
+            else " (not uploaded: state only)"))
+    if dry_run or not checked:
+        out("  %d move(s), %d quota unit(s)%s" % (len(checked), units,
+                                                  " (dry run)" if dry_run else ""))
+        if not checked and pending and not dry_run:
+            state["move_batch"] = None
+            yt.save_state(profile, state)
+        return summary
+    statuses = {}
+    if up:
+        try:
+            statuses = _read_statuses(session, [state["items"][i]["video_id"] for i in up])
+        except youtube_api.YouTubeApiError as exc:
+            summary["stopped"] = {"item": None, "error": str(exc)}
+            out("  STOP before any move: %s" % exc)
+            return summary
+        for item_id in up:
+            vid = state["items"][item_id]["video_id"]
+            st = statuses.get(vid)
+            if st is None:
+                raise yt.YouTubeRefused("%s: YouTube does not return video %s; nothing "
+                                        "was moved" % (item_id, vid))
+            if st.get("privacyStatus") != "private":
+                raise yt.YouTubeRefused("%s is %s on YouTube; nothing was moved"
+                                        % (item_id, st.get("privacyStatus")))
+            if not st.get("publishAt"):
+                raise yt.YouTubeRefused("%s is private with no publish time on YouTube; "
+                                        "nothing was moved" % item_id)
+    state["move_batch"] = {"started_at": yt.utc_z(now), "reason": reason,
+                           "moves": [{"id": i, "from": o, "to": n, "done": False}
+                                     for i, o, n in order]}
+    yt.save_state(profile, state)
+    for entry in state["move_batch"]["moves"]:
+        item_id, old, new = entry["id"], entry["from"], entry["to"]
+        rec = state["items"][item_id]
+        if rec.get("video_id"):
+            body = _status_body(statuses[rec["video_id"]], new)
+            try:
+                session.call(UPDATE_UNITS, "videos.update status", item_id,
+                             session.api.update_video_status, rec["video_id"], body)
+            except (youtube_api.YouTubeApiError, OverBudget) as exc:
+                summary["stopped"] = {"item": item_id, "error": str(exc)}
+                out("  STOP: %s  (%s); the moves already made stand, and "
+                    "youtube-replan finishes the batch" % (item_id, exc))
+                logger.warning("move stopped at %s: %s", item_id, exc)
+                return summary
+        rec["publish_at"] = new
+        rec.setdefault("moves", []).append({"at": yt.utc_z(now), "from": old, "to": new,
+                                            "reason": reason})
+        rec["updated_at"] = yt.utc_z(now)
+        entry["done"] = True
+        yt.save_state(profile, state)
+        summary["moved"].append(item_id)
+        line = "  MOVED: %s  %s -> %s" % (item_id, _label(old, cfg), _label(new, cfg))
+        out(line)
+        logger.info(line.strip())
+    state["move_batch"] = None
+    yt.save_state(profile, state)
+    return summary
+
+
+def move_dates(profile, moves, dry_run=False, now=None, api=None, out=print,
+               use_reserve=False, reason="move"):
+    """Move each ``(item_id, publish_at)`` in ``moves``. Uploaded items move on
+    YouTube (``videos.update part=status``, private with the new publishAt,
+    every other writable field as read); the rest move in the state only.
+
+    Refuses the whole batch, before any call, when a new time is under 2 hours
+    away, an item is public or publishes within 2 hours, two items would share
+    a slot, or the units do not fit today (``use_reserve`` lets the batch use
+    DEC-088's comment reserve; DEC-092(5) is the caller that may)."""
+    now = now or datetime.now(timezone.utc)
+    api = api or youtube_api
+
+    def body(cfg, summary, tag, refuse):
+        state = yt.load_state(profile)
+        session = _Session(profile, cfg, api, now, use_reserve=use_reserve)
+        result = apply_moves(profile, cfg, state, moves, session, now, out,
+                             dry_run=dry_run, reason=reason)
+        summary.update(result)
+        out("%s: %s %d of %d, %d quota units%s" % (
+            tag, "would move" if dry_run else "moved",
+            len(result["moves"]) if dry_run else len(result["moved"]),
+            len(result["moves"]), result["units"], ", stopped" if result["stopped"] else ""))
+        return (yt.EXIT_ERROR if result["stopped"] else yt.EXIT_OK), summary
+
+    return yt._run(profile, "move", dry_run, out, body)
+
+
+# ── replan ──────────────────────────────────────────────────────────────────
+
+def plan_replan(state, cfg, now):
+    """``[(item_id, old_iso, new_iso)]``: the moves that put every
+    not-yet-public item publishing more than 2 hours from now into plan order
+    over the same slots. An unfinished move batch's items count at the date
+    they had before it, so a rerun completes it."""
+    batch = state.get("move_batch") or {}
+    original = {m["id"]: m["from"] for m in batch.get("moves", []) if m.get("from")}
+    cands = []
+    for item_id, rec in state["items"].items():
+        if rec.get("status") == yt.ATTEMPTING or yt.display_state(rec, now) == "live":
+            continue
+        cur = yt.parse_instant(rec.get("publish_at"))
+        slot = yt.parse_instant(original.get(item_id, rec.get("publish_at")))
+        if cur is None or slot is None:
+            continue
+        if cur - now <= LOCK_AHEAD or slot - now <= LOCK_AHEAD:
+            continue
+        cands.append((rec, slot))
+    cache = {}
+    order = sorted((r for r, _s in cands),
+                   key=lambda r: yt.plan_sort_key(r, state, cfg.item_prefix, cache))
+    slots = sorted(s for _r, s in cands)
+    moves = []
+    for rec, slot in zip(order, slots):
+        new = yt.utc_z(slot)
+        if yt.parse_instant(rec["publish_at"]) != slot:
+            moves.append((rec["id"], rec["publish_at"], new))
+    return moves
+
+
+def replan(profile, dry_run=False, now=None, api=None, out=print):
+    """``youtube-replan``: put the future items in series order (DEC-091(2))
+    through :func:`move_dates`'s checks. Only changed items are moved."""
+    now = now or datetime.now(timezone.utc)
+    api = api or youtube_api
+
+    def body(cfg, summary, tag, refuse):
+        state = yt.load_state(profile)
+        plan = plan_replan(state, cfg, now)
+        session = _Session(profile, cfg, api, now)
+        if state.get("move_batch"):
+            out("  an earlier move batch stopped part way; this plan finishes it")
+        result = apply_moves(profile, cfg, state, [(i, n) for i, _o, n in plan],
+                             session, now, out, dry_run=dry_run, reason="replan",
+                             replace_batch=True)
+        summary.update(result)
+        if not plan:
+            out("%s: already in order; nothing to move" % tag)
+            return yt.EXIT_OK, summary
+        out("%s: %s %d of %d, %d quota units%s" % (
+            tag, "would move" if dry_run else "moved",
+            len(plan) if dry_run else len(result["moved"]), len(plan), result["units"],
+            ", stopped" if result["stopped"] else ""))
+        return (yt.EXIT_ERROR if result["stopped"] else yt.EXIT_OK), summary
+
+    return yt._run(profile, "replan", dry_run, out, body)
+
+
+# ── links ───────────────────────────────────────────────────────────────────
+
+def _snippet(rec, cfg, description):
+    """The snippet ``videos.update`` needs, as the upload built it, with
+    ``description`` in place of the stored one. Tags are always sent."""
+    return {"title": rec["title"], "description": description,
+            "tags": list(rec.get("tags") or []), "categoryId": cfg.category_id}
+
+
+def _soonest(state):
+    return sorted(state["items"].values(),
+                  key=lambda r: (r.get("publish_at") or "~", r["id"]))
+
+
+def guard_candidates(state, now):
+    """Uploaded items publishing within 3 hours (or already public) whose
+    description still holds a placeholder."""
+    out = []
+    for rec in _soonest(state):
+        if rec.get("status") != yt.UPLOADED or not rec.get("video_id"):
+            continue
+        if yt.LINK_MARK not in (rec.get("description") or ""):
+            continue
+        when = yt.parse_instant(rec.get("publish_at"))
+        if when is not None and when - now <= GUARD_AHEAD:
+            out.append(rec)
+    return out
+
+
+def _guard(profile, cfg, state, session, now, out, dry_run):
+    """Remove every placeholder line from :func:`guard_candidates`' videos.
+    It may use the comment reserve: text going public matters more."""
+    removed = []
+    for rec in guard_candidates(state, now):
+        new, dropped = yt.drop_link_lines(rec["description"])
+        if dry_run:
+            out("  WOULD REMOVE (%s): %s  %r" % (REASON_LINK_REMOVED, rec["id"], dropped))
+            removed.append(rec["id"])
+            continue
+        try:
+            session.call(UPDATE_UNITS, "videos.update snippet", rec["id"],
+                         session.api.update_video_snippet, rec["video_id"],
+                         _snippet(rec, cfg, new), use_reserve=True)
+        except (youtube_api.YouTubeApiError, OverBudget) as exc:
+            out("  GUARD FAILED: %s  (%s); its placeholder line is still on YouTube"
+                % (rec["id"], exc))
+            logger.error("%s: link guard failed for %s: %s", profile, rec["id"], exc)
+            continue
+        rec["description"] = new
+        rec["unresolved_links"] = None
+        rec.setdefault("link_unresolved_removed", []).append(
+            {"at": yt.utc_z(now), "lines": dropped})
+        rec["updated_at"] = yt.utc_z(now)
+        yt.save_state(profile, state)
+        removed.append(rec["id"])
+        line = "  %s: %s  removed %r" % (REASON_LINK_REMOVED, rec["id"], dropped)
+        out(line)
+        logger.warning(line.strip())
+    return removed
+
+
+def guard_links(profile, dry_run=False, now=None, api=None, out=print):
+    """The 3-hour guard alone, for a command that runs often (``youtube-engage``).
+    Reads the state first and makes no Google call when nothing is due.
+    Returns the ids whose line was (or would be) removed."""
+    now = now or datetime.now(timezone.utc)
+    if not os.path.exists(yt.state_path(profile)):
+        return []
+    state = yt.load_state(profile)
+    if not guard_candidates(state, now):
+        return []
+    cfg = yt.youtube_config(profile)
+    session = _Session(profile, cfg, api or youtube_api, now)
+    return _guard(profile, cfg, state, session, now, out, dry_run)
+
+
+def _fill(profile, cfg, state, session, now, out, dry_run):
+    targets = yt.link_targets(state)
+    result = {"filled": [], "state_only": [], "left": [], "units": 0, "stopped": None}
+    for rec in _soonest(state):
+        desc, pin = rec.get("description"), rec.get("pinned_comment")
+        if yt.LINK_MARK not in (desc or "") and yt.LINK_MARK not in (pin or ""):
+            continue
+        new_desc, desc_left = yt.fill_placeholders(desc, rec, targets)
+        new_pin, pin_left = yt.fill_placeholders(pin, rec, targets)
+        changed = False
+        if new_pin != pin:
+            out("  %s PINNED: %s" % ("WOULD FILL" if dry_run else "FILLED", rec["id"]))
+            if not dry_run:
+                rec["pinned_comment"] = new_pin
+                changed = True
+        if new_desc != desc and rec.get("status") == yt.UPLOADED and rec.get("video_id"):
+            if dry_run:
+                out("  WOULD FILL: %s  description on YouTube, %d units"
+                    % (rec["id"], UPDATE_UNITS))
+                result["units"] += UPDATE_UNITS
+                result["filled"].append(rec["id"])
+            elif result["stopped"] is not None:
+                desc_left = yt.fill_placeholders(desc, rec, {})[1]
+            else:
+                try:
+                    session.call(UPDATE_UNITS, "videos.update snippet", rec["id"],
+                                 session.api.update_video_snippet, rec["video_id"],
+                                 _snippet(rec, cfg, new_desc))
+                except (youtube_api.YouTubeApiError, OverBudget) as exc:
+                    result["stopped"] = {"item": rec["id"], "error": str(exc),
+                                         "quota": isinstance(exc, OverBudget)}
+                    out("  STOP: %s  (%s); the rest wait for the next run" % (rec["id"], exc))
+                    desc_left = yt.fill_placeholders(desc, rec, {})[1]
+                else:
+                    rec["description"] = new_desc
+                    result["units"] += UPDATE_UNITS
+                    result["filled"].append(rec["id"])
+                    changed = True
+                    out("  FILLED: %s  description on YouTube" % rec["id"])
+        elif new_desc != desc:
+            out("  %s: %s  description (not uploaded: state only)"
+                % ("WOULD FILL" if dry_run else "FILLED", rec["id"]))
+            result["state_only"].append(rec["id"])
+            if not dry_run:
+                rec["description"] = new_desc
+                changed = True
+        if desc_left or pin_left:
+            result["left"].append((rec["id"], desc_left + pin_left))
+        if not dry_run:
+            if rec.get("unresolved_links") != (desc_left or None):
+                rec["unresolved_links"] = desc_left or None
+                changed = True
+            if changed:
+                rec["updated_at"] = yt.utc_z(now)
+                yt.save_state(profile, state)
+    return result
+
+
+def fill_links(profile, dry_run=False, now=None, api=None, out=print):
+    """``youtube-links``: fill placeholders wherever the target has a video id
+    (one ``videos.update part=snippet`` per uploaded item, title, description,
+    tags and categoryId as the upload sent them; state only for the rest and
+    for pinned text), then the 3-hour guard. Keeps DEC-088's reserve: it stops
+    before eating into it, and tomorrow's run finishes."""
+    now = now or datetime.now(timezone.utc)
+    api = api or youtube_api
+
+    def body(cfg, summary, tag, refuse):
+        state = yt.load_state(profile)
+        session = _Session(profile, cfg, api, now)
+        result = _fill(profile, cfg, state, session, now, out, dry_run)
+        result["removed"] = _guard(profile, cfg, state, session, now, out, dry_run)
+        summary.update(result)
+        for item_id, left in result["left"]:
+            out("  UNRESOLVED: %s  %s" % (item_id, ", ".join(left)))
+        out("%s: %s %d on YouTube, %d in state only, %d with placeholders left, "
+            "%d line(s) removed by the guard; %d quota units%s" % (
+                tag, "would fill" if dry_run else "filled", len(result["filled"]),
+                len(result["state_only"]), len(result["left"]), len(result["removed"]),
+                result["units"], ", stopped (quota or error)" if result["stopped"] else ""))
+        # Reaching the reserve is the planned stop (tomorrow finishes); an
+        # API error is not.
+        stopped = result["stopped"]
+        return (yt.EXIT_ERROR if stopped and not stopped["quota"] else yt.EXIT_OK), summary
+
+    return yt._run(profile, "links", dry_run, out, body)
+
+
+# ── playlists ───────────────────────────────────────────────────────────────
+
+def series_plan(state, cfg):
+    """``[(series_key, title, [uploaded member records in plan order])]`` for
+    every series or group, in block order. The title is the series name."""
+    cache = {}
+    out = []
+    for key, members in yt.series_members(state).items():
+        ordered = sorted(members, key=lambda r: yt.plan_sort_key(r, state, cfg.item_prefix,
+                                                                 cache))
+        name = next((r.get("series_name") for r in ordered if r.get("series_name")), key)
+        uploaded = [r for r in ordered if r.get("status") == yt.UPLOADED and r.get("video_id")]
+        first = yt.plan_sort_key(ordered[0], state, cfg.item_prefix, cache)
+        out.append((first, key, name, uploaded))
+    out.sort(key=lambda x: x[0])
+    return [(k, n, u) for _f, k, n, u in out]
+
+
+def insert_position(desired, current, video_id):
+    """Where ``video_id`` goes in ``current`` (the playlist's video ids in
+    order): just after the last of its predecessors in ``desired`` that is
+    there, else first."""
+    preds = desired[:desired.index(video_id)]
+    at = [current.index(p) for p in preds if p in current]
+    return (max(at) + 1) if at else 0
+
+
+def sync_playlists(profile, dry_run=False, now=None, api=None, out=print):
+    """``youtube-playlists``: one public playlist per series or group with an
+    uploaded member, titled with the series name; a stored id is used as it
+    is and never retitled. Missing members are inserted in plan order (full
+    story last) at their ``position``; existing ones are not reordered. The
+    playlist is read first, so a rerun inserts nothing twice. A dry run makes
+    no Google call."""
+    now = now or datetime.now(timezone.utc)
+    api = api or youtube_api
+
+    def body(cfg, summary, tag, refuse):
+        state = yt.load_state(profile)
+        stored = state.setdefault("playlists", {})
+        session = _Session(profile, cfg, api, now)
+        plan = [x for x in series_plan(state, cfg) if x[2]]
+        summary.update(playlists={}, inserted=[], created=[], stopped=None)
+        mine = None
+        for key, title, members in plan:
+            desired = [r["video_id"] for r in members]
+            entry = stored.get(key)
+            out("  SERIES %s %r: %s" % (key, title, ", ".join(r["id"] for r in members)))
+            if dry_run:
+                out("    %s; any of the %d not in it would be inserted in this order"
+                    % ("playlist %s (stored)" % entry["playlist_id"] if entry
+                       else "would find or create a public playlist %r" % title,
+                       len(members)))
+                continue
+            try:
+                if entry is None:
+                    if mine is None:
+                        mine, token = [], None
+                        while True:
+                            page, token = session.call(LIST_UNITS, "playlists.list mine",
+                                                       None, api.my_playlists_page, token)
+                            mine.extend(page)
+                            if not token:
+                                break
+                    match = [p for p in mine if p["title"] == title]
+                    if match:
+                        entry = {"playlist_id": match[0]["playlist_id"], "title": title,
+                                 "found_at": yt.utc_z(now)}
+                        out("    FOUND: playlist %s %r" % (entry["playlist_id"], title))
+                    else:
+                        pid = session.call(INSERT_UNITS, "playlists.insert", key,
+                                           api.insert_playlist, title, "public")
+                        entry = {"playlist_id": pid, "title": title,
+                                 "created_at": yt.utc_z(now)}
+                        summary["created"].append(key)
+                        out("    CREATED: public playlist %s %r" % (pid, title))
+                    stored[key] = entry
+                    yt.save_state(profile, state)
+                pid = entry["playlist_id"]
+                current, token = [], None
+                while True:
+                    items, token = session.call(LIST_UNITS, "playlistItems.list", key,
+                                                api.playlist_page, pid, token)
+                    current.extend(i["video_id"] for i in items)
+                    if not token:
+                        break
+                for rec in members:
+                    vid = rec["video_id"]
+                    if vid in current:
+                        continue
+                    pos = insert_position(desired, current, vid)
+                    session.call(INSERT_UNITS, "playlistItems.insert", rec["id"],
+                                 api.insert_playlist_item, pid, vid, pos)
+                    current.insert(pos, vid)
+                    summary["inserted"].append(rec["id"])
+                    out("    INSERTED: %s at position %d" % (rec["id"], pos))
+            except (youtube_api.YouTubeApiError, OverBudget) as exc:
+                summary["stopped"] = {"series": key, "error": str(exc),
+                                      "quota": isinstance(exc, OverBudget)}
+                out("  STOP: %s  (%s); a rerun carries on" % (key, exc))
+                break
+            summary["playlists"][key] = {"playlist_id": pid, "title": entry.get("title"),
+                                         "order": [i for i in current]}
+            out("    ORDER: %s" % ", ".join(
+                next((r["id"] for r in members if r["video_id"] == v), v) for v in current))
+        out("%s: %d series; created %d playlist(s), inserted %d item(s)%s" % (
+            tag, len(plan), len(summary["created"]), len(summary["inserted"]),
+            ", stopped" if summary["stopped"] else ""))
+        stopped = summary["stopped"]
+        return (yt.EXIT_ERROR if stopped and not stopped["quota"] else yt.EXIT_OK), summary
+
+    return yt._run(profile, "playlists", dry_run, out, body)
+
+
+# ── pinned-comment drafts ───────────────────────────────────────────────────
+
+def pinned_key(video_id):
+    return PINNED_PREFIX + video_id
+
+
+def load_youtube_store(profile):
+    return post_store.load_synced_store(profile, platform=platforms.YOUTUBE)
+
+
+def pinned_candidates(state, store, now):
+    """Items with a pinned comment whose publish time has passed and whose
+    ``pinned:<video_id>`` key is not in the store in any state."""
+    out = []
+    for rec in _soonest(state):
+        if not rec.get("pinned_comment") or not rec.get("video_id"):
+            continue
+        if rec.get("pinned_skipped"):
+            continue
+        when = yt.parse_instant(rec.get("publish_at") or rec.get("uploaded_at"))
+        if when is None or when > now:
+            continue
+        if store.get(pinned_key(rec["video_id"])) is not None:
+            continue
+        out.append(rec)
+    return out
+
+
+def pinned_record(rec, text, cfg, now):
+    vid = rec["video_id"]
+    return {
+        "key": pinned_key(vid), "url": "https://www.youtube.com/watch?v=%s" % vid,
+        "author": "", "text": rec.get("title") or "", "category": KIND_PINNED,
+        "relevance_score": 0, "status": post_store.GENERATED, "trash_reason": None,
+        "comment": text, "comment_meta": {"source": "youtube.md pinned comment",
+                                          "item_id": rec["id"]},
+        "scraped_at": yt.utc_z(now), "generated_at": yt.utc_z(now),
+        "commented_at": None, "reviewed_at": None, "approved_hash": None,
+        "updated_at": yt.utc_z(now),
+        "youtube": {"kind": KIND_PINNED, "video_id": vid, "channel_id": cfg.channel_id,
+                    "channel_title": "", "title": rec.get("title") or "",
+                    "item_id": rec["id"], "published_at": rec.get("publish_at")},
+    }
+
+
+def create_pinned_drafts(profile, dry_run=False, now=None, api=None, out=print):
+    """For each item with a pinned comment that is now public (its time has
+    passed and ``videos.list`` says ``public``), one unapproved GENERATED draft
+    keyed ``pinned:<video_id>``, text verbatim with its links filled. A draft
+    with an unresolved link waits; 3 days after publish its placeholder lines
+    are dropped. A key already in the store is never added again. Code never
+    approves."""
+    now = now or datetime.now(timezone.utc)
+    api = api or youtube_api
+
+    def body(cfg, summary, tag, refuse):
+        state = yt.load_state(profile)
+        store = load_youtube_store(profile)
+        cands = pinned_candidates(state, store, now)
+        summary.update(created=[], waiting=[], skipped=[])
+        if not cands:
+            out("%s: no pinned comment is due" % tag)
+            return yt.EXIT_OK, summary
+        session = _Session(profile, cfg, api, now, use_reserve=True)
+        try:
+            statuses = _read_statuses(session, [r["video_id"] for r in cands])
+        except (youtube_api.YouTubeApiError, OverBudget) as exc:
+            out("%s: STOP before any draft: %s" % (tag, exc))
+            summary["stopped"] = str(exc)
+            return yt.EXIT_ERROR, summary
+        targets = yt.link_targets(state)
+        state_changed = False
+        for rec in cands:
+            st = statuses.get(rec["video_id"]) or {}
+            if st.get("privacyStatus") != "public":
+                out("  WAIT: %s  is %s on YouTube, not public yet"
+                    % (rec["id"], st.get("privacyStatus") or "not returned"))
+                summary["waiting"].append(rec["id"])
+                continue
+            text, left = yt.fill_placeholders(rec["pinned_comment"], rec, targets)
+            if left:
+                when = yt.parse_instant(rec.get("publish_at") or rec.get("uploaded_at"))
+                if now - when < PINNED_WAIT:
+                    out("  WAIT: %s  links not resolved yet (%s)" % (rec["id"], ", ".join(left)))
+                    summary["waiting"].append(rec["id"])
+                    continue
+                text, dropped = yt.drop_link_lines(text)
+                out("  DROPPED: %s  %d unresolved line(s) after 3 days: %r"
+                    % (rec["id"], len(dropped), dropped))
+                if not text:
+                    if not dry_run:
+                        rec["pinned_skipped"] = "every line held an unresolved link"
+                        state_changed = True
+                    summary["skipped"].append(rec["id"])
+                    continue
+            out("  %s: %s  %r" % ("WOULD DRAFT" if dry_run else "DRAFTED",
+                                  pinned_key(rec["video_id"]), text))
+            summary["created"].append(rec["id"])
+            if not dry_run:
+                store.posts[pinned_key(rec["video_id"])] = pinned_record(rec, text, cfg, now)
+        if summary["created"] and not dry_run:
+            store.save()
+        if state_changed:
+            yt.save_state(profile, state)
+        out("%s: %s %d pinned draft(s), %d waiting, %d skipped" % (
+            tag, "would draft" if dry_run else "drafted", len(summary["created"]),
+            len(summary["waiting"]), len(summary["skipped"])))
+        return yt.EXIT_OK, summary
+
+    return yt._run(profile, "pinned", dry_run, out, body)
+
+
+# ── the Studio checklist (local only) ───────────────────────────────────────
+
+def checklist_path(profile):
+    return os.path.join(yt.channel_dir(profile), CHECKLIST_NAME)
+
+
+def load_checklist(profile):
+    data = yt.read_json(checklist_path(profile), {"done": {}})
+    if not isinstance(data.get("done"), dict):
+        raise yt.YouTubeRefused("%s has no done object" % checklist_path(profile))
+    return data
+
+
+def set_checklist(profile, key, done, now=None):
+    """Tick (or untick) one checklist line. Local only."""
+    if not isinstance(key, str) or not key.startswith(("pin:", "related:")):
+        raise yt.YouTubeRefused("unknown checklist key %r" % (key,))
+    now = now or datetime.now(timezone.utc)
+    data = load_checklist(profile)
+    if done:
+        data["done"][key] = yt.utc_z(now)
+    else:
+        data["done"].pop(key, None)
+    yt.write_json_atomic(checklist_path(profile), data)
+    return data
+
+
+def studio_checklist(profile, state=None, store=None):
+    """What only YouTube Studio can do, from local files, no Google call:
+    ``pins`` (posted pinned comments to pin) and ``related`` (each series
+    part, with the full story to set as its related video). Each line has a
+    Studio link and its ``done`` tick."""
+    state = state if state is not None else yt.load_state(profile)
+    store = store if store is not None else load_youtube_store(profile)
+    done = load_checklist(profile)["done"]
+    pins = []
+    for rec in store.by_status(post_store.COMMENTED):
+        yd = rec.get("youtube") or {}
+        if yd.get("kind") != KIND_PINNED or not yd.get("comment_id"):
+            continue
+        key = "pin:%s" % yd["video_id"]
+        pins.append({"key": key, "video_id": yd["video_id"], "title": yd.get("title") or "",
+                     "item_id": yd.get("item_id"), "text": rec.get("comment") or "",
+                     "url": STUDIO_URL % (yd["video_id"], "comments"),
+                     "done": key in done})
+    related = []
+    for key, members in sorted(yt.series_members(state).items()):
+        full = next((r for r in members if r.get("part") == yt.PART_FULL), None)
+        if not full:
+            continue
+        for rec in sorted((r for r in members if isinstance(r.get("part"), int)),
+                          key=lambda r: r["part"]):
+            if not rec.get("video_id"):
+                continue
+            ck = "related:%s" % rec["video_id"]
+            related.append({"key": ck, "item_id": rec["id"], "series": key,
+                            "title": rec.get("title") or "", "video_id": rec["video_id"],
+                            "url": STUDIO_URL % (rec["video_id"], "edit"),
+                            "full_story_title": full.get("title") or "",
+                            "full_story_uploaded": bool(full.get("video_id")),
+                            "done": ck in done})
+    return {"pins": pins, "related": related}
+
+
+def panel_view(profile, now=None):
+    """The publishing panel's series part: the moves a replan would make, the
+    stored playlists and the Studio checklist. Local files only."""
+    now = now or datetime.now(timezone.utc)
+    cfg = yt.youtube_config(profile)
+    state = yt.load_state(profile)
+    plan = plan_replan(state, cfg, now)
+    return {
+        "out_of_order": [{"id": i, "from": o, "to": n,
+                          "from_pt": yt._local_label(o, yt.PACIFIC),
+                          "to_pt": yt._local_label(n, yt.PACIFIC)} for i, o, n in plan],
+        "move_units": move_units(sum(1 for i, _o, _n in plan
+                                     if state["items"][i].get("video_id"))),
+        "batch_pending": bool(state.get("move_batch")),
+        "playlists": state.get("playlists") or {},
+        "series": [{"key": k, "title": t, "uploaded": [r["id"] for r in m]}
+                   for k, t, m in series_plan(state, cfg)],
+        "checklist": studio_checklist(profile, state=state),
+    }

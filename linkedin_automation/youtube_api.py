@@ -490,3 +490,75 @@ def insert_reply(service, parent_id, text):
         raise YouTubeApiError("comments.insert answered with no comment id",
                               ambiguous=True)
     return cid
+
+
+# ── series (R11, D-044, DEC-091) ────────────────────────────────────────────
+#
+# ``videos.list`` and ``playlists.list`` / ``playlistItems.list`` cost 1 unit
+# a page; ``videos.update``, ``playlists.insert`` and ``playlistItems.insert``
+# cost 50. The caller charges both ledgers before each call. Nothing retries.
+
+def video_statuses(service, video_ids):
+    """``videos.list part=status`` for up to 50 ids (1 unit). ``{video_id:
+    status dict}``. A video Google does not return (deleted, not ours) is
+    absent from the answer."""
+    resp = _call(service.videos().list(part="status", id=",".join(video_ids),
+                                       maxResults=50), "videos.list")
+    return {i.get("id"): dict(i.get("status") or {}) for i in resp.get("items") or []
+            if i.get("id")}
+
+
+def update_video_status(service, video_id, status):
+    """``videos.update part=status`` (50 units). ``status`` replaces every
+    writable status field, so the caller sends the full set it read."""
+    _call(service.videos().update(part="status",
+                                  body={"id": video_id, "status": status}),
+          "videos.update")
+
+
+def update_video_snippet(service, video_id, snippet):
+    """``videos.update part=snippet`` (50 units). ``snippet`` must carry the
+    title, description, tags and categoryId: Google replaces the whole part,
+    and a missing ``tags`` would delete them."""
+    _call(service.videos().update(part="snippet",
+                                  body={"id": video_id, "snippet": snippet}),
+          "videos.update")
+
+
+def my_playlists_page(service, page_token=None):
+    """One page of ``playlists.list mine=true`` (1 unit). ``([{playlist_id,
+    title}], next_page_token)``."""
+    kwargs = {"part": "snippet", "mine": True, "maxResults": 50}
+    if page_token:
+        kwargs["pageToken"] = page_token
+    resp = _call(service.playlists().list(**kwargs), "playlists.list")
+    return ([{"playlist_id": i.get("id"),
+              "title": (i.get("snippet") or {}).get("title") or ""}
+             for i in resp.get("items") or [] if i.get("id")],
+            resp.get("nextPageToken"))
+
+
+def insert_playlist(service, title, privacy="public"):
+    """``playlists.insert`` (50 units). Returns the new playlist id."""
+    body = {"snippet": {"title": title}, "status": {"privacyStatus": privacy}}
+    resp = _call(service.playlists().insert(part="snippet,status", body=body),
+                 "playlists.insert")
+    pid = resp.get("id")
+    if not pid:
+        raise YouTubeApiError("playlists.insert answered with no playlist id",
+                              ambiguous=True)
+    return pid
+
+
+def insert_playlist_item(service, playlist_id, video_id, position):
+    """``playlistItems.insert`` (50 units) at ``position`` (0 is first).
+    Returns the new playlist item id."""
+    body = {"snippet": {"playlistId": playlist_id, "position": position,
+                        "resourceId": {"kind": "youtube#video", "videoId": video_id}}}
+    resp = _call(service.playlistItems().insert(part="snippet", body=body),
+                 "playlistItems.insert")
+    iid = resp.get("id")
+    if not iid:
+        raise YouTubeApiError("playlistItems.insert answered with no item id",
+                              ambiguous=True)
+    return iid

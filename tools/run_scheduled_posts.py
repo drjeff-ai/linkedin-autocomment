@@ -41,6 +41,14 @@ and the channel's publisher lock; none is run by any task or drain:
     youtube-import    --profile P [--dry-run]   video-publisher's history (V1-M)
     youtube-cutover   --profile P [--dry-run]   move the brand here (Jeff runs it)
     youtube-thumbnails --profile P [--max N] [--dry-run]
+    youtube-series    --profile P [--dry-run]   series fields from each item's
+                      folder (local; intake also does this)
+    youtube-replan    --profile P [--dry-run]   put future videos in series
+                      order over the dates they hold (R11, DEC-091)
+    youtube-links     --profile P [--dry-run]   fill [LINK ...] placeholders,
+                      then the 3-hour guard; youtube-schedule runs this after
+                      uploading
+    youtube-playlists --profile P [--dry-run]   one public playlist per series
                       poster thumbnails on uploaded videos (after cutover)
 
 Instagram through Buffer (I1, linkedin_automation/instagram_channel.py):
@@ -104,6 +112,7 @@ from linkedin_automation import topup  # noqa: E402
 from linkedin_automation import books  # noqa: E402
 from linkedin_automation import youtube_channel as yt  # noqa: E402
 from linkedin_automation import youtube_engage as ye  # noqa: E402
+from linkedin_automation import youtube_series as ys  # noqa: E402
 from linkedin_automation import instagram_channel as ig  # noqa: E402
 
 load_dotenv()
@@ -242,6 +251,7 @@ def main():
         "books", "add-book", "recheck-holds", "release-hold", "hold", "holds",
         "youtube-intake", "youtube-schedule", "youtube-status", "youtube-import",
         "youtube-cutover", "youtube-thumbnails", "youtube-discover", "youtube-watch",
+        "youtube-series", "youtube-replan", "youtube-links", "youtube-playlists",
         "youtube-grow", "youtube-find",
         "youtube-draft", "youtube-engage", "youtube-morning", "instagram-from-youtube"])
     ap.add_argument("--csv", help="the content calendar (schedule pass)")
@@ -344,6 +354,16 @@ def main():
         if name == "schedule":
             code, _s = yt.schedule(args.profile, max_uploads=args.max_uploads,
                                    dry_run=args.dry_run)
+            # R11: the daily upload task fills links in the same command
+            # (no task change); it keeps the comment reserve.
+            link_code, _l = ys.fill_links(args.profile, dry_run=args.dry_run, out=out)
+            code = max(code, link_code)
+        elif name in ("replan", "links", "playlists"):
+            code, _s = {"replan": ys.replan, "links": ys.fill_links,
+                        "playlists": ys.sync_playlists}[name](
+                args.profile, dry_run=args.dry_run, out=out)
+        elif name == "series":
+            code, _s = yt.backfill(args.profile, dry_run=args.dry_run, out=out)
         elif name == "status":
             code, _s = yt.status(args.profile)
         elif name == "thumbnails":

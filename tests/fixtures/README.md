@@ -139,3 +139,11 @@ nine-month-stale instagram_bot reference and **unverified**: no live
 Instagram capture exists yet. `tests/fake_ig_driver.py` serves them to the
 adapter; `tests/test_instagram_adapter.py` runs the `ig_*` registry entries
 against them. Every handle and caption is invented.
+
+## youtube_series/ (R11, D-044)
+
+The one exception to "synthetic". These five `youtube.md` files are copied
+verbatim from our own channels' Drive folders (TH-030, TH-034, TH-045, TH-035,
+C-026), as D-044 asks. They are the brand's own published metadata, with no
+member names or third-party text. `tests/test_youtube_series.py` parses them
+for series lines, full stories, the ONE TIP group and pinned comments.
