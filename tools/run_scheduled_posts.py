@@ -51,6 +51,13 @@ and the channel's publisher lock; none is run by any task or drain:
                       or in the day's normal slot with the queue pushed back a
                       day (R12, DEC-092). youtube-schedule applies each queued
                       item's `Priority: next|extra` line first.
+    topical-post      --profile P --platform C (--extra | --bump)
+                      [--date YYYY-MM-DD|next] [--window NAME]
+                      (--text TEXT | --text-file F) [--image-url PATH]
+                      [--link U] [--dry-run]
+                      a topical Buffer post (R13, DEC-095): an extra is queued
+                      at its slot and sent now, nothing moves; a bump takes the
+                      slot and later queued posts shift one slot
     youtube-links     --profile P [--dry-run]   fill [LINK ...] placeholders,
                       then the 3-hour guard; youtube-schedule runs this after
                       uploading
@@ -115,6 +122,7 @@ from linkedin_automation import csv_pipeline as cp  # noqa: E402
 from linkedin_automation import platforms  # noqa: E402
 from linkedin_automation import profile_manager as pm  # noqa: E402
 from linkedin_automation import topup  # noqa: E402
+from linkedin_automation import topical_posts  # noqa: E402
 from linkedin_automation import books  # noqa: E402
 from linkedin_automation import youtube_channel as yt  # noqa: E402
 from linkedin_automation import youtube_engage as ye  # noqa: E402
@@ -247,13 +255,40 @@ def _printer_that_also_logs(handler):
     return out
 
 
+def _topical_post_command(ap, args, out=print):
+    """``topical-post``: build the row from the flags and hand it to
+    ``topical_posts.topical_post``. Never --allow-production: a bare CLI run
+    is refused on a declared-production identity, as topup is."""
+    if not args.profile:
+        ap.error("topical-post needs --profile")
+    if bool(args.extra) == bool(args.bump):
+        ap.error("topical-post needs exactly one of --extra or --bump")
+    if (args.text is None) == (args.text_file is None):
+        ap.error("topical-post needs exactly one of --text or --text-file")
+    if args.allow_production:
+        ap.error("topical-post does not take --allow-production")
+    text = args.text
+    if args.text_file is not None:
+        with open(args.text_file, encoding="utf-8") as f:
+            text = f.read()
+    row = {"post_text": text, "topic": "", "tags": "",
+           "image_path": args.image_url or "", "first_comment_link": ""}
+    if args.link:
+        row[cp.LINK_COLUMN] = args.link
+    code, _s = topical_posts.topical_post(
+        args.profile, args.platform, row,
+        topical_posts.MODE_EXTRA if args.extra else topical_posts.MODE_BUMP,
+        date=args.date, window=args.window, dry_run=args.dry_run, out=out)
+    return code
+
+
 def main():
     _make_output_unicode_safe()
     ap = argparse.ArgumentParser(
         description=__doc__,
         formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("pass_name", choices=[
-        "schedule", "comment", "status", "topup",
+        "schedule", "comment", "status", "topup", "topical-post",
         "books", "add-book", "recheck-holds", "release-hold", "hold", "holds",
         "youtube-intake", "youtube-schedule", "youtube-status", "youtube-import",
         "youtube-cutover", "youtube-thumbnails", "youtube-discover", "youtube-watch",
@@ -331,6 +366,18 @@ def main():
     ap.add_argument("--date", default="next", metavar="YYYY-MM-DD|next",
                     help="youtube-move: the day (default next: the earliest day whose "
                          "slot is 2 hours away)")
+    ap.add_argument("--window", default=None, metavar="NAME",
+                    help="topical-post: the time window (morning, afternoon, "
+                         "late_afternoon, evening, night)")
+    ap.add_argument("--text", default=None,
+                    help="topical-post: the post text, sent as given")
+    ap.add_argument("--text-file", default=None, metavar="F",
+                    help="topical-post: read the post text from this UTF-8 file")
+    ap.add_argument("--image-url", default=None, metavar="PATH",
+                    help="topical-post: the post's image (the row's "
+                         "image_path: a local file, uploaded when sent)")
+    ap.add_argument("--link", default=None, metavar="U",
+                    help="topical-post: the post's link")
     ap.add_argument("--log-file", default=None,
                     help="also append this run's log to this file")
     ap.add_argument("--verbose", action="store_true")
@@ -408,6 +455,9 @@ def main():
                         "cutover": yt.cutover}[name](args.profile,
                                                     dry_run=args.dry_run)
         return code
+
+    if args.pass_name == "topical-post":
+        return _topical_post_command(ap, args, out=out)
 
     if args.pass_name == "topup":
         if not args.profile:

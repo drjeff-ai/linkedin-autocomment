@@ -819,7 +819,10 @@ def test_still_no_commenting_route_exists():
     creates_a_post - and creates nothing. `books/add`, `holds/recheck` and
     `holds/release` (F7, D-025) queue rows PENDING in our own state file and
     write our own hold file; they read Buffer's board list and nothing else,
-    and cannot create a post or comment (tests/test_books.py).
+    and cannot create a post or comment (tests/test_books.py). `topical`
+    (D-046 R13) queues one post and, like `schedule`, may create it in Buffer
+    through `schedule_pass` (one row, under the publisher lock, only with
+    `confirm: true`); it never comments (tests/test_topical_posts.py).
     """
     writes = sorted(str(r) for r in dashboard.app.url_map.iter_rules()
                     if str(r).startswith("/api/scheduled")
@@ -833,7 +836,8 @@ def test_still_no_commenting_route_exists():
                       "/api/scheduled/<profile_name>/rows/delete",
                       "/api/scheduled/<profile_name>/schedule",
                       "/api/scheduled/<profile_name>/settings",
-                      "/api/scheduled/<profile_name>/settings/test"], writes
+                      "/api/scheduled/<profile_name>/settings/test",
+                      "/api/scheduled/<profile_name>/topical"], writes
 
 
 # ─── Rendering: the failure every API test missed ────────────────────────────

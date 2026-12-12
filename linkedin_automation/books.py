@@ -532,7 +532,10 @@ def _queue(session, index, passing, checker, start, now, live_boards, say):
     if not passing:
         return [], []
     state = session.state
-    before = topup._pending(state)
+    # Topical rows keep their slot and are not re-dated (D-046 R13), so
+    # they are neither in the merge order nor in the checks below.
+    before = [(k, r) for k, r in topup._pending(state)
+              if not cp.is_topical(state.rows[k])]
     before_keys = [k for k, _r in before]
     existing = []
     for k, row in before:
@@ -565,7 +568,8 @@ def _queue(session, index, passing, checker, start, now, live_boards, say):
     cp.redate_pending(session.profile, session.platform, cadence.per_day,
                       start=start, now=now, state=state,
                       windows_for=cadence.windows_for, order=order)
-    after = [k for k, _r in topup._pending(state)]
+    after = [k for k, _r in topup._pending(state)
+             if not cp.is_topical(state.rows[k])]
     # DEC-033 and the no-move rule, checked on the result, not assumed: every
     # row pending before is still pending under the same key, in the same
     # relative order, and the queue is exactly the merged order.

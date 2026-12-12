@@ -1834,9 +1834,35 @@ header {
           <input class="input" id="schpImage" placeholder="image_path (local path)">
           <input class="input" id="schpLink" placeholder="first_comment_link">
         </div>
-        <div style="margin-top:0.6rem">
-          <button class="btn" onclick="schpAddOne()">Add to queue</button>
+        <div style="display:flex;gap:0.5rem;align-items:center;flex-wrap:wrap;
+                    margin-top:0.6rem">
+          <label style="font-size:0.78rem;color:var(--text-dim)">Topical
+            <select class="input" id="schpTopicalMode" onchange="schpTopicalModeChanged()"
+                    style="width:auto;display:inline-block">
+              <option value="normal">Normal</option>
+              <option value="extra">Extra (sent to Buffer now, nothing moves)</option>
+              <option value="bump">Bump (takes the slot, later queued posts shift one)</option>
+            </select></label>
+          <span id="schpTopicalSlot" style="display:none;font-size:0.78rem;color:var(--text-dim)">
+            date <input class="input" id="schpTopicalDate" placeholder="next or YYYY-MM-DD"
+                        value="next" style="width:10rem;display:inline-block">
+            window <select class="input" id="schpTopicalWindow" style="width:auto;display:inline-block">
+              <option value="">(first open)</option>
+              <option value="morning">morning</option>
+              <option value="afternoon">afternoon</option>
+              <option value="late_afternoon">late_afternoon</option>
+              <option value="evening">evening</option>
+              <option value="night">night</option>
+            </select></span>
         </div>
+        <div style="margin-top:0.6rem">
+          <button class="btn" id="schpAddBtn" onclick="schpAddOne()">Add to queue</button>
+          <button class="btn" id="schpTopicalPreviewBtn" style="display:none"
+                  onclick="schpTopical(true)">Preview</button>
+          <button class="btn" id="schpTopicalConfirmBtn" style="display:none" disabled
+                  onclick="schpTopical(false)">Confirm</button>
+        </div>
+        <div id="schpTopicalResult" style="margin-top:0.6rem"></div>
       </div>
 
       <div id="schpAddResult" style="margin-top:0.8rem"></div>
@@ -3902,6 +3928,10 @@ function schpRow(r, readOnly) {
       img.thumb +
       '<div style="flex:1;min-width:0">' +
         '<div style="font-size:0.86rem;line-height:1.45">' +
+          (r.topical ? '<span class="schp-topical-tag" title="topical ' +
+            schpEsc(r.topical.mode || '') + '" style="font-size:0.68rem;' +
+            'padding:0.05rem 0.35rem;border-radius:4px;margin-right:0.35rem;' +
+            'background:rgba(255,170,0,0.18);color:#ffcc66">topical</span>' : '') +
           (schpEsc(r.preview) || '<span style="color:var(--text-dim)">(no text)</span>') +
         '</div>' +
         meaning + img.line + link + hold + problem + expand +
@@ -4419,13 +4449,14 @@ function schpCalChip(item, idx, withTime) {
   const b = schpCalBadge(item.group);
   const name = item.title || item.preview || '(no text)';
   const time = withTime && item.time_label ? item.time_label + ' · ' : '';
+  const topical = item.detail && item.detail.topical ? 'topical · ' : '';
   return '<div class="schp-cal-chip" role="button" tabindex="0" ' +
     'title="' + schpEsc(item.platform_label + ' · ' + (item.time_label || '') + ' · ' + name) + '" ' +
     'onclick="schpCalShow(' + idx + ')" ' +
     'style="cursor:pointer;margin-top:0.2rem;padding:0.1rem 0.35rem;border-radius:4px;' +
     'font-size:0.68rem;line-height:1.3;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;' +
     'background:' + b.bg + ';color:' + b.fg + '">' +
-    schpEsc(time + name) + '</div>';
+    schpEsc(topical + time + name) + '</div>';
 }
 
 function schpRenderCalendar(d, start, end) {
@@ -4649,6 +4680,103 @@ async function schpAddOne() {
   if (d && d.counts.accepted) {
     ['schpText', 'schpTopic', 'schpImage', 'schpLink'].forEach(
       id => { document.getElementById(id).value = ''; });
+  }
+}
+
+// Topical posts (D-046 R13). Normal leaves the form exactly as it was; Extra
+// and Bump swap "Add to queue" for Preview then Confirm. The date and window
+// above are not used for a topical post: it takes the slot the plan chooses.
+let schpTopicalPreviewed = null;   // the request body the last Preview showed
+
+function schpTopicalModeChanged() {
+  const mode = document.getElementById('schpTopicalMode').value;
+  const topical = mode !== 'normal';
+  document.getElementById('schpTopicalSlot').style.display = topical ? '' : 'none';
+  document.getElementById('schpAddBtn').style.display = topical ? 'none' : '';
+  document.getElementById('schpTopicalPreviewBtn').style.display = topical ? '' : 'none';
+  const confirm = document.getElementById('schpTopicalConfirmBtn');
+  confirm.style.display = topical ? '' : 'none';
+  confirm.disabled = true;
+  schpTopicalPreviewed = null;
+  document.getElementById('schpTopicalResult').innerHTML = '';
+}
+
+function schpTopicalBody(dryRun) {
+  return {
+    platform: schpPlatform,
+    mode: document.getElementById('schpTopicalMode').value,
+    date: document.getElementById('schpTopicalDate').value.trim() || 'next',
+    window: document.getElementById('schpTopicalWindow').value || null,
+    dry_run: dryRun,
+    row: {
+      post_text: document.getElementById('schpText').value,
+      tags: document.getElementById('schpTags').value,
+      image_path: document.getElementById('schpImage').value,
+      first_comment_link: document.getElementById('schpLink').value
+    }
+  };
+}
+
+function schpTopicalRender(d, ok) {
+  const parts = [];
+  if (!ok) {
+    parts.push('<div style="color:#ff8080;font-size:0.82rem">' +
+      schpEsc(d.error || 'refused') + '</div>');
+  }
+  if (d.date) {
+    parts.push('<div style="font-size:0.82rem"><strong>New post:</strong> ' +
+      schpEsc(d.date + ' ' + d.time_window) + '</div>');
+    if ((d.moves || []).length) {
+      parts.push('<div style="font-size:0.8rem;margin-top:0.3rem">Moves:</div>');
+      d.moves.forEach(m => parts.push(
+        '<div style="font-size:0.78rem;color:var(--text-dim)">' +
+        schpEsc(m.preview || '(no text)') + ' — ' +
+        schpEsc(m.old_date + ' ' + m.old_window) + ' → ' +
+        schpEsc(m.new_date + ' ' + m.new_window) + '</div>'));
+    } else {
+      parts.push('<div style="font-size:0.78rem;color:var(--text-dim)">No queued post moves.</div>');
+    }
+    parts.push('<div style="font-size:0.8rem;margin-top:0.3rem">Goes to Buffer now: <strong>' +
+      (d.send_now ? 'yes' : 'no — with the next schedule or top-up') + '</strong></div>');
+  }
+  if (ok && d.note) {
+    parts.push('<div style="font-size:0.8rem;margin-top:0.3rem;color:#6fd694">' +
+      schpEsc(d.note) + '</div>');
+  }
+  document.getElementById('schpTopicalResult').innerHTML = parts.join('');
+}
+
+async function schpTopical(dryRun) {
+  const confirmBtn = document.getElementById('schpTopicalConfirmBtn');
+  let body = schpTopicalBody(dryRun);
+  if (!dryRun) {
+    // Confirm applies exactly what was previewed, nothing edited since.
+    const again = JSON.stringify(Object.assign({}, body, {dry_run: true}));
+    if (!schpTopicalPreviewed || again !== schpTopicalPreviewed) {
+      document.getElementById('schpTopicalResult').innerHTML =
+        '<div style="color:#ffcc66;font-size:0.82rem">The form changed since the Preview. Preview again.</div>';
+      confirmBtn.disabled = true;
+      return;
+    }
+    body.confirm = true;
+  }
+  confirmBtn.disabled = true;
+  const res = await fetch(`/api/scheduled/${currentProfile}/topical`, {
+    method: 'POST', headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify(body)
+  });
+  const d = await res.json();
+  schpTopicalRender(d, res.ok);
+  if (dryRun) {
+    schpTopicalPreviewed = res.ok ? JSON.stringify(body) : null;
+    confirmBtn.disabled = !res.ok;
+  } else {
+    schpTopicalPreviewed = null;
+    if (res.ok) {
+      ['schpText', 'schpImage', 'schpLink'].forEach(
+        id => { document.getElementById(id).value = ''; });
+    }
+    await loadScheduledQueue();
   }
 }
 

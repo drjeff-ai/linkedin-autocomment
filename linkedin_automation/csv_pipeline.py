@@ -782,6 +782,22 @@ def _verify_identity_linkedin(poster, expect_slug):
 
 # ─── queueing: rows enter as PENDING, before anything is scheduled ───────────
 
+def queue_problems(row, platform, boards=None, now=None, tz=None):
+    """Every reason ``row`` cannot be queued on ``platform``; empty when it can.
+
+    The one check :func:`queue_rows` runs on each row, shared with the
+    topical-post path (D-046 R13) so a post added either way meets the same
+    rules: the channel's own ``validate_row`` plus, on a channel that names
+    boards, the board resolving against ``boards``.
+    """
+    channel = channels.resolve((platform or "").lower())
+    problems = validate_row(row, now=now, tz=tz, platform=platform)
+    board = board_problem(channel, row, boards)
+    if board:
+        problems.append(board)
+    return problems
+
+
 def queue_rows(rows, state, now=None, tz=None, boards=None):
     """Validate every row, then store only the ones that passed.
 
@@ -829,10 +845,7 @@ def queue_rows(rows, state, now=None, tz=None, boards=None):
 
     checked = []
     for index, row in enumerate(rows, start=1):
-        problems = validate_row(row, now=now, tz=tz, platform=state.platform)
-        board = board_problem(channel, row, boards)
-        if board:
-            problems.append(board)
+        problems = queue_problems(row, state.platform, boards, now=now, tz=tz)
         checked.append((index, row, problems))
 
     for index, row, problems in checked:
@@ -941,6 +954,33 @@ def held_rows(state):
 #: would hash to a new key at schedule time, and the same CSV uploaded again
 #: would queue it twice. It is not a CSV column and never enters a hash.
 PINNED_KEY = "_queued_key"
+
+#: Set on a state entry queued by the topical-post path (D-046 R13):
+#: ``{"mode": "extra" | "bump", "at": <UTC ISO>}``. A topical row keeps the
+#: slot it was given: :func:`redate_pending` never moves it and treats its
+#: slot as taken. It lives on the entry, not the row, so it never enters a
+#: hash.
+TOPICAL = "topical"
+
+#: Statuses in which a topical row still holds its slot. A FAILED row holds
+#: nothing: no post exists and none will go out.
+TOPICAL_HOLDING_STATES = SCHEDULABLE_STATES + PUBLISHED_STATES
+
+
+def is_topical(entry):
+    """Was this state entry queued as a topical post?"""
+    return bool(isinstance(entry, dict) and entry.get(TOPICAL))
+
+
+def topical_slots(state):
+    """``{(YYYY-MM-DD, window)}`` held by topical rows that still hold one."""
+    taken = set()
+    for entry in state.rows.values():
+        if is_topical(entry) and entry.get("status") in TOPICAL_HOLDING_STATES:
+            row = entry.get("row") or {}
+            taken.add((str(row.get("date") or "").strip(),
+                       str(row.get("time_window") or "").strip().lower()))
+    return taken
 
 
 def effective_row_key(row, state, platform=None):
@@ -1082,6 +1122,10 @@ def redate_pending(profile, channel, per_day, start=None, rng=None,
     nothing is written. Without it the order is :func:`pending_rows` order,
     exactly as before.
 
+    Topical rows (:data:`TOPICAL`, D-046 R13) are left where they are: they
+    are not PENDING rows to re-date, ``order`` does not name them, and a slot
+    a topical row holds is skipped, so the day carries one fewer re-dated row.
+
     Returns ``[{"key", "date", "time_window", "old_date", "old_window"}]`` in
     order.
     """
@@ -1098,9 +1142,13 @@ def redate_pending(profile, channel, per_day, start=None, rng=None,
     elif (state.platform or "") != (channel or "").lower():
         raise ValueError("state is for %r, not %r" % (state.platform, channel))
 
+    # Topical rows keep their slot (D-046 R13): never re-dated, and their
+    # slots are taken, so no other row is re-dated onto one.
     waiting = [(k, v) for k, v in state.rows.items()
-               if v.get("status") == PENDING and v.get("row")]
+               if v.get("status") == PENDING and v.get("row")
+               and not is_topical(v)]
     waiting.sort(key=_waiting_sort_key)
+    taken = topical_slots(state)
     if order is not None:
         order = list(order)
         by_key = dict(waiting)
@@ -1132,6 +1180,7 @@ def redate_pending(profile, channel, per_day, start=None, rng=None,
                          if w in remaining]
         else:
             names = _day_windows(n, windows, windows_for)
+        names = [w for w in names if (day.isoformat(), w) not in taken]
         slots.extend((day, w) for w in names)
         empty_run = 0 if names else empty_run + 1
         if empty_run >= REDATE_MAX_EMPTY_DAYS:

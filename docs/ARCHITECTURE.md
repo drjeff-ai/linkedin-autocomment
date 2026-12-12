@@ -1151,7 +1151,9 @@ it was queued under. `schedule_pass` keys each row through
 `effective_row_key`, which honours the pin only when the state entry under it
 pins the same key and holds the same content. Otherwise, as for a CSV that
 happens to carry the field, the row is keyed from its content. The same CSV
-queued again therefore still reads as already queued.
+queued again therefore still reads as already queued. Rows queued as topical
+posts (R13, section 10.15) are not re-dated, and the slots they hold are
+skipped, so no other row is re-dated onto one.
 
 **Per-day counts (F4).** `per_day` may also be a callable `date -> int`, 0 to
 the number of windows, so each day gets its own count; a day given 0 gets no
@@ -1178,7 +1180,8 @@ Pinterest placement without one is unchanged
 (`tests/fixtures/window_placement_golden.json`, generated before F5). The
 dashboard's add-one-post dropdown still offers the three defaults.
 
-*Verification anchor (10.2): 2026-11-20, branch `f5-extra-windows`
+*Verification anchor (10.2): 2026-12-12, branch `r13-buffer-topical` (the
+topical skip, `tests/test_topical_posts.py`); 2026-11-20, branch `f5-extra-windows`
 (`tests/test_extra_windows.py`, `tests/test_window_defaults_golden.py`);
 2026-11-17, branch `f4-per-day-count`
 (`tests/test_redate_pending.py`); 2026-11-16, branch `f3-redate-pending`
@@ -1979,6 +1982,80 @@ unreadable manifest), the createPost input at the transport for a Reel and an
 image, video hosting and its verify step, both caption layouts, the dry run
 writing nothing, and the calendar. Reverting `csv_pipeline.py` alone turns
 17 of them red.*
+
+### 10.15 Topical posts on Buffer channels: extra or bump (R13, DEC-095)
+
+`linkedin_automation/topical_posts.py` lets Jeff put out a post that cannot
+wait for its turn, on any channel in `channels.REGISTRY` (the dashboard shows
+it on the Scheduled Posting add-post form; LinkedIn first). The text is his and
+is sent as given: a row with no `post_text` is refused, and nothing generates
+or edits text (DEC-005).
+
+- **Extra** (`plan_topical_extra`): the post is queued at the chosen
+  `(date, window)` and sent to Buffer now, which holds it until then. Nothing
+  moves. It may share a slot or a day with a queued row.
+- **Bump** (`plan_topical_bump`): the slot list is the PENDING rows that are
+  not topical, in `_waiting_sort_key` order (HELD rows, topical rows and
+  SCHEDULED-or-later rows are never in it and never move). The new post takes
+  the chosen slot. The first listed row at or after that slot, and every later
+  one, takes the next row's slot; the last takes the slot after the queue's
+  end: the overlay `cadence`'s next slot if it has one (`Cadence.per_day`,
+  `Cadence.windows_for`), else the next day in the last row's window. A slot
+  after the last row moves nothing. `send_now` is true only when the new slot
+  is earlier than every remaining PENDING slot.
+- **"next"**: for an extra, the first window not begun, after the latest
+  SCHEDULED `due_at`, holding no PENDING or topical row (the default windows,
+  or only `--window`). For a bump, the first PENDING row's slot.
+- **Refusals**, all before anything is written: a slot whose window has begun;
+  a bump on or before the latest SCHEDULED `due_at` (`use Extra: posts already
+  in Buffer cannot move`, since `buffer_client` can only create); a bump into a
+  queue whose first PENDING row's window has begun (`the queue is overdue
+  ...; use Extra, or re-date the queue first`); a profile whose automations are
+  off; a scheduling pass running in the dashboard; the production gate
+  (`allow_production` only from the dashboard, as `_gated_schedule_pass`); a
+  row the channel's checks refuse (`csv_pipeline.queue_problems`, the same
+  function `queue_rows` now calls); a post already in the queue.
+
+**Apply** (`topical_post`). It takes the channel's publisher lock (never
+waiting; the refusal names the holder), re-reads the state, plans, and writes
+the moves and the new row in **one** atomic save. A moved row changes only
+`date` and `time_window` and gets `_queued_key`, as `redate_pending` does, so
+its key never moves (DEC-033). The new entry carries `topical: {mode, at}` on
+the entry, outside the hashed row. If `send_now`, it reads the free-slot count
+with `max_age=0` and runs one `schedule_pass` with `[new row]` and
+`max_new=1`; with no free slot the row stays PENDING (`queued; no free Buffer
+slot, it goes out with the next schedule or top-up`). A dashboard pass holding
+stale copies of moved rows drops them in `_rows_still_schedulable`, so no row
+is posted twice. A dry run reads without the lock, writes nothing, makes no
+Buffer call, and prints each move and whether it would send now.
+
+**Topical rows keep their slot.** `redate_pending` (and so the top-up's
+overdue re-date) skips entries with `topical`, and treats the slot of every
+topical row that still holds one (PENDING, HELD, SCHEDULED or later; not
+FAILED) as taken, so the day carries one fewer re-dated row. `books._queue`
+leaves topical rows out of its merge order for the same reason.
+
+**Surfaces.** CLI: `tools/run_scheduled_posts.py topical-post --profile P
+--platform C (--extra | --bump) [--date YYYY-MM-DD|next] [--window NAME]
+(--text TEXT | --text-file F) [--image-url PATH] [--link U] [--dry-run]`;
+`--image-url` fills the row's `image_path`, a local file uploaded at send
+time. Route: `POST /api/scheduled/<p>/topical` with `{platform, row, mode,
+date, window, dry_run}`; a real run needs `"confirm": true` (400 otherwise),
+refusals are 409 (403 production, 502 Buffer). The form's Topical choice
+(Normal, Extra, Bump) swaps "Add to queue" for Preview then Confirm, and
+Confirm sends exactly what was previewed. `_scheduled_row_view` carries
+`topical`, and the queue row and calendar chip show a "topical" tag.
+
+*Verification anchor (10.15): 2026-12-12, branch `r13-buffer-topical`;
+`tests/test_topical_posts.py` covers each planner case (extra free and held
+slot, bump head, middle, free gap and past the end, with and without a
+cadence, SCHEDULED overlap, overdue, begun window, HELD and topical rows never
+moved), pinned keys through a later `schedule_pass`, one state write, the lock
+refusal, the one-row send, no-slot PENDING, the dry run, the stale dashboard
+pass after a bump, the re-date and top-up skips, the route's confirm rule and
+refusals, the queue tag, the CLI, and a golden for the normal add-post form.
+Mutations (no topical skip, no taken slots, no pin, sending every pending
+row, no overdue or SCHEDULED check, HELD rows moved) each turn tests red.*
 
 ---
 

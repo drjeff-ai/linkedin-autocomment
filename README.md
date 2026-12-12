@@ -279,6 +279,21 @@ for the counts.** Files on disk are derived output, never state.
   a Windows task that runs it daily at 07:00, 13:00 and 21:00, logging to
   `data/logs/topup.log`. Run it yourself; nothing registers it for you.
 
+### Topical posts (`topical-post`)
+- Put out a post that cannot wait for its turn, on a Buffer channel (LinkedIn,
+  X, Pinterest). Two modes:
+  - **Extra**: queued at its slot and sent to Buffer now; nothing else moves.
+  - **Bump**: takes the slot; that queued post and every later one shift one
+    slot. Sent now only when it is first in line.
+- `uv run python tools/run_scheduled_posts.py topical-post --profile <p> --platform <ch> (--extra | --bump) [--date YYYY-MM-DD|next] [--window NAME] (--text TEXT | --text-file F) [--image-url PATH] [--link U] [--dry-run]`.
+  `--image-url` is a local image file (the row's `image_path`).
+- A bump is refused on or before the last post already in Buffer ("use
+  Extra"), and when the queue's first post is overdue. Posts already in Buffer
+  and held posts never move; row keys never move. The re-date and the top-up
+  leave a topical post's slot alone.
+- Dashboard: the add-post form's Topical choice (Normal, Extra, Bump), then
+  Preview and Confirm. Exit codes as `topup`.
+
 ### Books and holds (Pinterest)
 - For a channel whose overlay has a `books` section (`content_root`,
   `series_order`, `csv_board_series`, `board_map`, `link_keep_prefix_series`),
