@@ -38,6 +38,7 @@ from . import csv_pipeline
 from . import content_calendar
 from . import books as books_mod
 from . import publisher_lock
+from . import topical_posts
 from . import youtube_channel
 from . import youtube_series
 from . import youtube_engage
@@ -2025,6 +2026,9 @@ def _scheduled_row_view(key, rec):
         # Anything with a post_id exists on LinkedIn. The UI uses this to refuse
         # to offer any control that would imply re-posting.
         "has_post": bool(rec.get("post_id")),
+        # D-046 R13: queued by the topical-post path ({mode, at}), or None.
+        # The chip and queue row carry a "topical" tag from it.
+        "topical": rec.get(csv_pipeline.TOPICAL) or None,
     }
 
 
@@ -2688,6 +2692,69 @@ def scheduled_add_rows(profile_name):
         "counts": {"accepted": len(accepted), "rejected": len(rejected),
                    "skipped": len(skipped), "read": len(rows)},
     })
+
+
+@app.route('/api/scheduled/<profile_name>/topical', methods=['POST'])
+def scheduled_topical(profile_name):
+    """POST - a topical post: Extra or Bump (D-046 R13, DEC-095).
+
+    Body: ``{platform, row, mode, date, window, dry_run, confirm}``. ``row``
+    takes the same columns as the add-post form. ``dry_run: true`` is the
+    Preview: the plan (the new post's slot, each moved post, whether it goes
+    to Buffer now), with nothing written or sent. A real run needs
+    ``"confirm": true``, because it can send a post to Buffer that cannot be
+    taken back from here.
+
+    Refusals answer 409 (403 for the production gate, 502 for a Buffer error),
+    with the plan's lines so the page can show why.
+    """
+    refused = _automations_refusal(profile_name)
+    if refused:
+        return refused
+    try:
+        platform = _req_platform()
+    except ValueError as exc:
+        return jsonify({"error": str(exc)}), 400
+    body = request.json if request.is_json else None
+    if not isinstance(body, dict):
+        return jsonify({"error": "Request body must be a JSON object"}), 400
+    raw = body.get("row")
+    if not isinstance(raw, dict):
+        return jsonify({"error": "row must be an object of the post's "
+                                 "columns"}), 400
+    mode = body.get("mode")
+    if mode not in topical_posts.MODES:
+        return jsonify({"error": "mode must be extra or bump"}), 400
+    dry_run = body.get("dry_run") is True
+    if not dry_run and body.get("confirm") is not True:
+        return jsonify({"error": "A topical post is sent to Buffer and cannot "
+                                 "be taken back from here. Preview it, then "
+                                 "confirm (confirm: true)."}), 400
+    # The add-post form's columns, nothing else: a stray field must not
+    # change the row's identity hash. date and time_window come from the plan.
+    row = {c: (raw.get(c) or "") for c in csv_pipeline.COLUMNS
+           if c not in ("date", "time_window")}
+    optional = (csv_pipeline.LINK_COLUMN,) + tuple(
+        c.name for c in channels.resolve(platform).extra_columns)
+    for name in optional:
+        if raw.get(name):
+            row[name] = raw[name]
+    code, summary = topical_posts.topical_post(
+        profile_name, platform, row, mode,
+        date=body.get("date") or topical_posts.NEXT,
+        window=body.get("window") or None, dry_run=dry_run,
+        out=lambda _line: None, allow_production=True,
+        scheduling_busy=lambda: not can_start_scheduling_task(profile_name))
+    status = {topical_posts.EXIT_OK: 200,
+              topical_posts.EXIT_REFUSED: 409,
+              topical_posts.EXIT_PRODUCTION_REFUSED: 403,
+              topical_posts.EXIT_BUFFER_ERROR: 502}.get(code, 500)
+    payload = dict(summary, ok=code == topical_posts.EXIT_OK)
+    if summary.get("refused"):
+        payload["error"] = summary["refused"]
+    elif code != topical_posts.EXIT_OK:
+        payload["error"] = summary.get("note")
+    return jsonify(payload), status
 
 
 def _scheduled_channel_id(profile_name, platform=platforms.DEFAULT):
