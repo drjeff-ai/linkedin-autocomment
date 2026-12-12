@@ -644,7 +644,10 @@ def sync_playlists(profile, dry_run=False, now=None, api=None, out=print):
                     yt.save_state(profile, state)
                 pid = entry["playlist_id"]
                 current, token = [], None
-                while True:
+                # A playlist made in this run is empty, and Google answers
+                # playlistItems.list on it with 404 playlistNotFound for a
+                # while (seen live 2026-12-12), so it is not read.
+                while key not in summary["created"]:
                     items, token = session.call(LIST_UNITS, "playlistItems.list", key,
                                                 api.playlist_page, pid, token)
                     current.extend(i["video_id"] for i in items)

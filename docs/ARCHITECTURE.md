@@ -1841,7 +1841,7 @@ when nothing is due.
 with an uploaded member, titled with the series name. The id is stored in
 `youtube_state.json` `playlists[<key>]`. A stored id is used and never
 retitled. With no stored id, it finds a playlist by exact title
-(`playlists.list mine`) or creates one. It reads `playlistItems.list` first and
+(`playlists.list mine`) or creates one. It reads `playlistItems.list` first (not for a playlist created in the same run, which Google answers with 404 for a while) and
 inserts the missing members at `position`, after their last predecessor in
 plan order. Existing items are not reordered. A dry run calls nothing.
 **Pinned drafts** (`create_pinned_drafts`, run by `youtube-morning`). Once an
