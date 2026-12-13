@@ -562,3 +562,33 @@ def insert_playlist_item(service, playlist_id, video_id, position):
         raise YouTubeApiError("playlistItems.insert answered with no item id",
                               ambiguous=True)
     return iid
+
+
+def video_parts(service, video_ids):
+    """``videos.list part=snippet,status`` for up to 50 ids (1 unit). ``{video_id:
+    {"snippet": {...}, "status": {...}}}``; a video Google does not return is
+    absent (R14: the read before a title change)."""
+    resp = _call(service.videos().list(part="snippet,status", id=",".join(video_ids),
+                                       maxResults=50), "videos.list")
+    return {i.get("id"): {"snippet": dict(i.get("snippet") or {}),
+                          "status": dict(i.get("status") or {})}
+            for i in resp.get("items") or [] if i.get("id")}
+
+
+def playlist_item_ids(service, playlist_id, page_token=None):
+    """One page of ``playlistItems.list part=contentDetails`` (1 unit).
+    ``([(playlist_item_id, video_id)], next_page_token)``: the ids
+    ``playlistItems.delete`` needs (R14)."""
+    kwargs = {"part": "contentDetails", "playlistId": playlist_id, "maxResults": 50}
+    if page_token:
+        kwargs["pageToken"] = page_token
+    resp = _call(service.playlistItems().list(**kwargs), "playlistItems.list")
+    return ([(i.get("id"), (i.get("contentDetails") or {}).get("videoId"))
+             for i in resp.get("items") or [] if i.get("id")],
+            resp.get("nextPageToken"))
+
+
+def delete_playlist_item(service, playlist_item_id):
+    """``playlistItems.delete`` (50 units). Removes one entry from a playlist;
+    the video itself is untouched."""
+    _call(service.playlistItems().delete(id=playlist_item_id), "playlistItems.delete")

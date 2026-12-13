@@ -377,6 +377,18 @@ for the counts.** Files on disk are derived output, never state.
   [--dry-run]`. An extra goes out the same day at the overlay's `extra_time`
   (default `"17:00"`) and nothing else moves; a bump takes the day's normal slot
   and moves that video and every later one a day later.
+- Posting plans (R14, docs/ARCHITECTURE.md §10.13). `youtube-hold --profile P
+  --date YYYY-MM-DD --label TEXT` keeps a day free for a video that is not
+  here yet (`youtube-unhold --profile P --date D` frees it); nothing fills a
+  held day by itself. To give it its video, put `Date: YYYY-MM-DD` above the
+  first `##` of that video's `youtube.md` (the daily run moves it there once),
+  or press "Move…" (Bump, that date). `youtube-retire --profile P --item ID
+  [--dry-run]` sets a not-yet-public video private with no publish time and
+  takes it out of its playlist; it is never deleted or published again.
+  `youtube-title --profile P --item ID --title TEXT [--dry-run]` changes one
+  title, verbatim. `youtube-apply-plan --profile P --plan F.json [--dry-run]`
+  applies a whole plan (retire, moves, holds, titles) and refuses before any
+  call if it does not fit today's quota.
 - Tasks: the daily upload task runs intake, schedule and links. The Engage task
   runs the 3-hour link check, and the Morning task drafts pinned comments.
   Replan, playlists and thumbnails run only when you run them.

@@ -1908,6 +1908,60 @@ rule; the CLI). Counting the item's own slot as held turns 2 tests red;
 dropping the priority skip in `assign_dates` turns 1 red; not using the reserve
 turns 1 red.*
 
+*Posting plans (R14, D-047, DEC-097), `youtube_plan.py`.* **Held days.**
+`held_dates: {YYYY-MM-DD: label}` lives in `youtube_state.json` (it changes
+with plans, so not in config). `assign_dates` never dates a video onto one;
+`plan_bump`'s cascade steps over a held day, so a held day never ends a chain;
+a bump's "next" skips it (an extra's does not: an extra is not the normal
+slot); `plan_replan` never deals out a slot on one. A move whose new time is
+a held day's normal slot clears the hold inside `apply_moves`
+(`held_day_of`), so an explicit date (Move…, `youtube-move --date`, a `Date:`
+line, a plan) is the only way onto one. `youtube-hold --date D --label TEXT`
+refuses a day a video publishes on or one under 2 hours away;
+`youtube-unhold --date D` frees it. `attention_lines` gives Needs attention
+`Held for "<label>": no video yet (<day>)` from 2 days before (DEC-097(6)),
+and the calendar shows each held day in the held colour (`key: held:<day>`).
+**Retire.** `youtube-retire --item ID [--dry-run]` reads the status (1 unit),
+refuses a video public in state or on YouTube, then `videos.update
+part=status` with every writable field as read, `private`, and no
+`publishAt` (50), then removes it from its series' stored playlist
+(`playlistItems.list` 1 + `playlistItems.delete` 50). The record keeps its
+`video_id`, becomes status `retired` with `publish_at: null` and
+`retired: {at, publish_at_was, playlist_removed}`. Nothing deletes a video.
+Skips: `schedule` and `assign_dates` (queued only), `check_moves`,
+`_check_target` (refuse), `plan_replan`, `_fill`, `pinned_candidates`,
+`series_members` (so playlists and the Studio checklist), `link_targets`,
+`thumbnail_candidates`, the calendar, `merge_item` (an import leaves it
+unchanged). Intake knows its folder by name.
+**Titles.** `youtube-title --item ID --title TEXT [--dry-run]` reads
+`videos.list part=snippet,status` (1), sends back every writable snippet
+field as read with only `title` changed (`videos.update part=snippet`, 50),
+and stores `title_override`. `display_title` (override, else title) feeds
+the upload body, the panel and the calendar; `merge_item` keeps the override
+over video-publisher's title. Text is verbatim; over 100 characters refuses.
+**`Date:` line.** `Date: YYYY-MM-DD` above the first `##` is read at intake
+into `date` (a known queued item picks one up once); with a `Priority:` line
+too, Date wins and a `NOTE` is printed and logged. `apply_priorities` applies
+dates first: `move_item` bump onto that day, once (`date_applied_at`). A
+past day, one under 2 hours away, or a refused move is `HELD: ...`, stored as
+`date_held` and shown in Needs attention; `schedule` leaves a date-pending item
+alone. **Plan files.** `youtube-apply-plan --plan F.json [--dry-run]`: a JSON
+list of `{date, item}`, `{date, hold_label}`, `{retire: [...]}` and
+`{titles: {item: title}}`. `plan_actions` checks everything first (unknown
+items, duplicate days, a date under 2 hours away, slot clashes on the state as
+it will be after the retirements, a hold on a day a video keeps, title
+length) and sums the units; the run refuses before any call when they exceed
+today's room with the comment reserve (DEC-092(5)). Order: retire, moves
+(`apply_moves`, latest first, one batch), holds, titles. An entry already in
+place is skipped, so a rerun does only what is left.
+*Verification anchor (10.13, R14): 2026-12-13, branch `r14-held-days`;
+`tests/test_youtube_plan.py` (held days in assign_dates, the cascade, next,
+replan and the explicit-date clear; retire's body, refusals and skips; the
+title read and snippet equality; the Date line once and against Priority;
+plan order, budget refusal with no call, dry run, rerun). Dropping the held
+check in `assign_dates` turns 1 test red; dropping the retired skip in
+`_fill` turns 1 red.*
+
 ### 10.14 Instagram through Buffer (I1, D-030, DEC-071, DEC-072)
 
 Instagram posts (images and Reels) are a Buffer channel, `channels.INSTAGRAM`,

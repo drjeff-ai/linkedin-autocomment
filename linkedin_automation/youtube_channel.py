@@ -60,7 +60,10 @@ QUEUED = "queued"
 ATTEMPTING = "attempting"
 UPLOADED = "uploaded"
 FAILED = "failed"
-STATES = (QUEUED, ATTEMPTING, UPLOADED, FAILED)
+#: R14 (DEC-097(2)): set private with no publishAt on YouTube, never deleted,
+#: and never scheduled, moved, linked or published again by code.
+RETIRED = "retired"
+STATES = (QUEUED, ATTEMPTING, UPLOADED, FAILED, RETIRED)
 
 #: YouTube's quota day runs on Pacific time, whatever the profile's zone.
 PACIFIC = ZoneInfo("America/Los_Angeles")
@@ -622,11 +625,12 @@ def read_item_folder(folder, video_suffix=DEFAULT_VIDEO_SUFFIX,
     if reason:
         return None, reason
     fields["media_path"] = mp4
-    priority, reason = parse_priority(text)
+    requests, note, reason = item_text_fields(text)
     if reason:
         return None, reason
-    if priority:
-        fields["priority"] = priority
+    fields.update(requests)
+    if note:
+        fields["date_note"] = note
     # Only the series fields that apply: a plain item's record is unchanged.
     fields.update({k: v for k, v in series_fields(
         os.path.basename(os.path.normpath(folder)), text, prefix, series_groups).items()
@@ -729,6 +733,46 @@ def parse_priority(text):
                   "'Priority: extra'" % line.group(1).strip())
 
 
+#: ``Date: YYYY-MM-DD`` above the first ``##`` (R14, DEC-097(3)).
+DATE_LINE_RE = re.compile(r"^[ \t]*Date:[ \t]*(.*?)[ \t]*$", re.IGNORECASE | re.MULTILINE)
+
+
+def parse_date_line(text):
+    """``(YYYY-MM-DD, None)``, ``(None, None)`` when there is no Date line, or
+    ``(None, reason)`` for a value that is not a real ``YYYY-MM-DD`` date. The
+    first Date line above the first ``##`` heading counts, as for Priority."""
+    text = (text or "").replace("\r\n", "\n")
+    m = FIRST_H2_RE.search(text)
+    head = text[:m.start()] if m else text
+    line = DATE_LINE_RE.search(head)
+    if not line:
+        return None, None
+    value = line.group(1).strip()
+    try:
+        if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", value):
+            raise ValueError(value)
+        datetime.strptime(value, "%Y-%m-%d")
+    except ValueError:
+        return None, "bad Date line %r: it must be 'Date: YYYY-MM-DD'" % value
+    return value, None
+
+
+def item_text_fields(text):
+    """The Priority and Date requests in one youtube.md: ``({"priority"?,
+    "date"?}, note, reason)``. When both appear, Date wins and ``note`` says so
+    (R14). ``reason`` is set for a malformed line."""
+    priority, reason = parse_priority(text)
+    if reason:
+        return {}, None, reason
+    day, reason = parse_date_line(text)
+    if reason:
+        return {}, None, reason
+    if day:
+        note = ("Date: %s wins over Priority: %s" % (day, priority)) if priority else None
+        return {"date": day}, note, None
+    return ({"priority": priority} if priority else {}), None, None
+
+
 def series_fields(item_id, text, prefix=DEFAULT_ITEM_PREFIX, series_groups=()):
     """The series fields for one item from its folder name and youtube.md:
     ``{series_key, series_name, part, part_total, pinned_comment}``, each None
@@ -818,10 +862,11 @@ def backfill_series(state, cfg, now):
 
 
 def series_members(state):
-    """``{series_key: [record, ...]}`` for every record with a series key."""
+    """``{series_key: [record, ...]}`` for every record with a series key. A
+    retired item (R14) has left its series."""
     out = {}
     for rec in state["items"].values():
-        if rec.get("series_key"):
+        if rec.get("series_key") and rec.get("status") != RETIRED:
             out.setdefault(rec["series_key"], []).append(rec)
     return out
 
@@ -850,9 +895,11 @@ def plan_sort_key(rec, state, prefix=DEFAULT_ITEM_PREFIX, _cache=None):
 
 def link_targets(state):
     """``{series_key: {part or "full": video_id}}`` for every series member
-    YouTube has (a video id)."""
+    YouTube has (a video id). A retired video is never a link target."""
     out = {}
     for rec in state["items"].values():
+        if rec.get("status") == RETIRED:
+            continue
         if rec.get("series_key") and rec.get("video_id") and rec.get("part") is not None:
             out.setdefault(rec["series_key"], {})[rec["part"]] = rec["video_id"]
     return out
@@ -912,25 +959,64 @@ def held_days(state, tz):
     return held
 
 
+#: R14 (DEC-097(3)): ``{YYYY-MM-DD: label}`` in the state, days kept free for
+#: a video that is not here yet. Nothing places a video on one by itself; an
+#: explicit date (Move…, ``youtube-move --date``, a ``Date:`` line) may, and
+#: that clears the hold.
+HELD_FIELD = "held_dates"
+
+
+def held_dates(state):
+    """The state's held days, ``{YYYY-MM-DD: label}`` (empty when none)."""
+    raw = state.get(HELD_FIELD) or {}
+    if not isinstance(raw, dict):
+        raise YouTubeRefused("%s is not an object in the YouTube state" % HELD_FIELD)
+    return raw
+
+
+def is_held(state, day):
+    """True when local date ``day`` is held."""
+    return day.isoformat() in held_dates(state)
+
+
+def clear_hold(state, day):
+    """Remove the hold on local date ``day``; returns its label, or None."""
+    holds = held_dates(state)
+    label = holds.pop(day.isoformat(), None)
+    if label is not None:
+        state[HELD_FIELD] = holds
+    return label
+
+
+def date_pending(rec):
+    """A queued item with a ``Date:`` line the daily run has not yet applied
+    (R14). Like a Priority, the normal schedule leaves it alone until then."""
+    return (rec.get("status") == QUEUED and bool(rec.get("date"))
+            and not rec.get("date_applied_at"))
+
+
 def assign_dates(state, cfg, now):
     """Date every queued item that has no ``publish_at``, in C-number order:
     each gets the next day with a free slot whose time is at least 15 minutes
-    ahead. Days already held are not reused; existing dates never change.
+    ahead. Days already held, by a video or by a hold (R14), are not used;
+    existing dates never change.
     Returns ``[(item_id, publish_at)]`` and updates ``state`` in place."""
     held = held_days(state, cfg.tz)
+    holds = held_dates(state)
     taken = {parse_instant(r.get("publish_at")) for r in state["items"].values()
              if r.get("publish_at")}
     todo = sorted((i for i, r in state["items"].items()
                    if r.get("status") == QUEUED and not r.get("publish_at")
-                   and not priority_pending(r)),
+                   and not priority_pending(r) and not date_pending(r)),
                   key=_prefix_key(cfg.item_prefix))
     assigned = []
     day = now.astimezone(cfg.tz).date()
 
     def free_slot(d):
         """The first slot of day ``d`` that no item holds and is far enough
-        ahead, or None when the day is full (``per_day`` held) or past."""
-        if held[d] >= cfg.per_day:
+        ahead, or None when the day is full (``per_day`` held), held for a
+        coming video, or past."""
+        if held[d] >= cfg.per_day or d.isoformat() in holds:
             return None
         for index in range(cfg.per_day):
             when = slot_time(d, cfg, index)
@@ -1217,6 +1303,9 @@ def merge_item(existing, new, now):
     """
     if existing is None:
         return "created", new, None
+    if existing.get("status") == RETIRED:
+        # R14: a retired video never comes back through an import.
+        return "unchanged", existing, None
     rec = dict(existing)
     note = None
     if existing.get("status") == UPLOADED:
@@ -1249,6 +1338,9 @@ def merge_item(existing, new, now):
         elif new.get("publish_at") and rec.get("publish_at") != new["publish_at"]:
             note = ("dates differ: kept %s, video-publisher has %s"
                     % (rec["publish_at"], new["publish_at"]))
+    if existing.get(TITLE_OVERRIDE):
+        # R14: a title set with youtube-title wins over every other source.
+        rec["title"] = existing[TITLE_OVERRIDE]
     if all(rec.get(k) == existing.get(k) for k in _COMPARED + ("attempt_started_at", "error")):
         return "unchanged", existing, note
     rec["updated_at"] = utc_z(now)
@@ -1309,7 +1401,7 @@ def _local_label(iso, tz=PACIFIC):
 def _state_lines(state, now):
     counts = Counter(display_state(r, now) for r in state["items"].values())
     return ", ".join("%s %d" % (k, counts[k]) for k in
-                     ("live", "scheduled", "queued", "attempting", "failed")
+                     ("live", "scheduled", "queued", "attempting", "failed", RETIRED)
                      if counts.get(k)) or "no items"
 
 
@@ -1395,10 +1487,17 @@ def intake(profile, dry_run=False, now=None, out=print):
                 skipped.append((item_id, reason))
                 out("  SKIP (%s): %s" % (reason, item_id))
                 continue
+            note = fields.pop("date_note", None)
             state["items"][item_id] = new_record(item_id, now, prefix=cfg.item_prefix,
                                                  source_folder=folder, **fields)
             new.append(item_id)
             out("  %s: %s  %r" % ("WOULD ADD" if dry_run else "ADDED", item_id, fields["title"]))
+            if note:
+                out("  NOTE: %s  %s" % (item_id, note))
+                logger.info("%s: %s: %s", profile, item_id, note)
+            if fields.get("date"):
+                out("  DATE: %s  Date: %s (the daily run moves it there once)"
+                    % (item_id, fields["date"]))
         # R11: series fields for every record, from its current folder.
         series = backfill_series(state, cfg, now)
         for item_id, diff in series:
@@ -1424,10 +1523,12 @@ def priority_pending(rec):
 
 
 def _pick_up_priority(rec, cfg, out, dry_run):
-    """A known, queued item whose youtube.md gained a valid ``Priority:`` line
-    since intake takes it, once. Returns True when it was set (or would be)."""
-    if (rec.get("status") != QUEUED or rec.get("priority")
-            or rec.get("priority_applied_at") or not rec.get("source_folder")):
+    """A known, queued item whose youtube.md gained a valid ``Priority:`` or
+    ``Date:`` line (R14) since intake takes it, once. Date wins over Priority.
+    Returns True when one was set (or would be)."""
+    if (rec.get("status") != QUEUED or rec.get("priority") or rec.get("date")
+            or rec.get("priority_applied_at") or rec.get("date_applied_at")
+            or not rec.get("source_folder")):
         return False
     folder = os.path.join(cfg.content_root, rec["id"])
     if not os.path.isdir(folder):
@@ -1436,16 +1537,23 @@ def _pick_up_priority(rec, cfg, out, dry_run):
     if not os.path.isfile(md):
         return False
     with open(md, encoding="utf-8-sig", errors="replace") as f:
-        value, reason = parse_priority(f.read())
+        requests, note, reason = item_text_fields(f.read())
     if reason:
         out("  SKIP PRIORITY (%s): %s" % (reason, rec["id"]))
         return False
-    if not value:
+    if not requests:
         return False
-    out("  %s: %s  Priority: %s" % ("WOULD SET PRIORITY" if dry_run else "PRIORITY SET",
-                                    rec["id"], value))
+    if note:
+        out("  NOTE: %s  %s" % (rec["id"], note))
+        logger.info("%s: %s", rec["id"], note)
+    if "date" in requests:
+        out("  %s: %s  Date: %s" % ("WOULD SET DATE" if dry_run else "DATE SET",
+                                    rec["id"], requests["date"]))
+    else:
+        out("  %s: %s  Priority: %s" % ("WOULD SET PRIORITY" if dry_run else "PRIORITY SET",
+                                        rec["id"], requests["priority"]))
     if not dry_run:
-        rec["priority"] = value
+        rec.update(requests)
     return True
 
 
@@ -1588,10 +1696,20 @@ def cutover(profile, dry_run=False, now=None, out=print):
 
 # ── youtube-schedule ────────────────────────────────────────────────────────
 
+#: R14: the title set with ``youtube-title``. It wins over youtube.md and
+#: video-publisher on every later intake, import, upload and view.
+TITLE_OVERRIDE = "title_override"
+
+
+def display_title(rec):
+    """The item's title: its ``title_override`` when set, else ``title``."""
+    return rec.get(TITLE_OVERRIDE) or rec.get("title")
+
+
 def build_upload_body(rec, cfg):
     """The ``videos.insert`` body: private, with ``status.publishAt`` in UTC."""
     return {
-        "snippet": {"title": rec["title"], "description": rec["description"],
+        "snippet": {"title": display_title(rec), "description": rec["description"],
                     "tags": list(rec.get("tags") or []), "categoryId": cfg.category_id},
         "status": {"privacyStatus": "private", "publishAt": rec["publish_at"],
                    "selfDeclaredMadeForKids": False},
@@ -1631,7 +1749,7 @@ def schedule(profile, max_uploads=None, dry_run=False, now=None, api=None, out=p
             save_state(profile, state)
         dated = sorted((i for i, r in state["items"].items()
                         if r.get("status") == QUEUED and r.get("publish_at")
-                        and not priority_pending(r)),
+                        and not priority_pending(r) and not date_pending(r)),
                        key=lambda i: (state["items"][i]["publish_at"],
                                       _order_key(i, prefix=cfg.item_prefix)))
         summary.update(dated=assigned, uploaded=[], skipped=[], stopped=None, remaining=[],
@@ -1944,7 +2062,8 @@ def thumbnail_candidates(state, cfg):
     out = []
     for item_id in sorted(state["items"], key=_prefix_key(cfg.item_prefix)):
         rec = state["items"][item_id]
-        if not rec.get("video_id") or rec.get("thumbnail") == THUMB_SET:
+        if not rec.get("video_id") or rec.get("thumbnail") == THUMB_SET \
+                or rec.get("status") == RETIRED:
             continue
         poster = poster_path(rec, cfg)
         if poster:
@@ -2021,6 +2140,36 @@ def thumbnails(profile, dry_run=False, max_items=None, now=None, api=None, out=p
     return _run(profile, "thumbnails", dry_run, out, body)
 
 
+# ── held days and Date requests in view (R14) ───────────────────────────────
+
+#: A held day with no video is shown this many days ahead (DEC-097(6)).
+HELD_WARN_DAYS = 2
+
+
+def _held_label(day, cfg):
+    """``Mon 2026-12-14 12:00 PST``: a held day at its first normal slot."""
+    d = datetime.strptime(day, "%Y-%m-%d").date()
+    return _local_label(utc_z(slot_time(d, cfg, 0)), cfg.tz)
+
+
+def attention_lines(state, cfg, now):
+    """Plain lines for Needs attention: each held day from 2 days before it
+    with no video yet, and each ``Date:`` request that could not be applied."""
+    today = now.astimezone(cfg.tz).date()
+    dated = held_days(state, cfg.tz)
+    lines = []
+    for day, label in sorted(held_dates(state).items()):
+        d = datetime.strptime(day, "%Y-%m-%d").date()
+        if today <= d <= today + timedelta(days=HELD_WARN_DAYS) and not dated[d]:
+            lines.append('Held for "%s": no video yet (%s)' % (label, _held_label(day, cfg)))
+    for item_id in sorted(state["items"], key=_prefix_key(cfg.item_prefix)):
+        rec = state["items"][item_id]
+        if date_pending(rec) and rec.get("date_held"):
+            lines.append("HELD: %s  Date: %s was not applied (%s)"
+                         % (item_id, rec["date"], rec["date_held"]))
+    return lines
+
+
 # ── youtube-status ──────────────────────────────────────────────────────────
 
 def status(profile, now=None, out=print):
@@ -2042,6 +2191,11 @@ def status(profile, now=None, out=print):
                 if r.get("uploaded_at") else "no date",
                 thumbnail_label(r),
                 "  (%s)" % r["error"] if r.get("error") else ""))
+        for day, label in sorted(held_dates(state).items()):
+            out("  %-11s %-48s %-12s %s" % ("held", "Held for %r" % label, "-",
+                                             _held_label(day, cfg)))
+        for line in attention_lines(state, cfg, now):
+            out("  ATTENTION: %s" % line)
         brands = read_marker(marker_path(cfg))
         out("%s: %s; quota %d of %d on %s (Pacific); token %s; video-publisher "
             "marker %s %s" % (
@@ -2075,6 +2229,9 @@ def plain_skip_reason(reason):
     if r.startswith("bad Priority line"):
         return ("youtube.md has a Priority line that is not 'Priority: next' or "
                 "'Priority: extra' (%s)." % r[len("bad Priority line "):].split(":")[0])
+    if r.startswith("bad Date line"):
+        return ("youtube.md has a Date line that is not 'Date: YYYY-MM-DD' (%s)."
+                % r[len("bad Date line "):].split(":")[0])
     return "youtube.md needs fixing: %s." % r if r else "Unknown reason."
 
 
@@ -2103,7 +2260,7 @@ def publishing_view(profile, now=None):
         iso = rec.get("publish_at")
         when = parse_instant(iso)
         items.append({
-            "id": item_id, "title": rec.get("title") or "", "state": shown,
+            "id": item_id, "title": display_title(rec) or "", "state": shown,
             "publish_at": iso,
             "publish_pt": _local_label(iso, PACIFIC) if when else None,
             "video_id": rec.get("video_id"),
@@ -2113,6 +2270,8 @@ def publishing_view(profile, now=None):
             # video was placed.
             "priority": rec.get("priority") if priority_pending(rec) else None,
             "topical": (rec.get("topical") or {}).get("mode"),
+            # R14: a Date line waiting for the daily run.
+            "date_request": rec.get("date") if date_pending(rec) else None,
         })
     items.sort(key=lambda r: (r["publish_at"] or "~",
                               _order_key(r["id"], prefix=cfg.item_prefix)))
@@ -2138,8 +2297,11 @@ def publishing_view(profile, now=None):
     return {
         "configured": True, "profile": profile,
         "counts": {k: counts.get(k, 0) for k in
-                   ("live", "scheduled", "queued", "attempting", "failed")},
+                   ("live", "scheduled", "queued", "attempting", "failed", RETIRED)},
         "items": items,
+        "held": [{"date": day, "label": label, "pt": _held_label(day, cfg)}
+                 for day, label in sorted(held_dates(state).items())],
+        "attention": attention_lines(state, cfg, now),
         "last_scheduled": last.isoformat() if last else None,
         "runway_days": runway,
         "skipped": skipped, "new_folders": new_folders, "intake_note": intake_note,
@@ -2171,8 +2333,21 @@ def calendar_items(profile, now=None):
     now = now or datetime.now(timezone.utc)
     state = read_json(path, {"items": {}})
     out = []
+    for day, label in sorted((state.get(HELD_FIELD) or {}).items()):
+        # R14: a held day, at its normal slot's time, in the held colour.
+        out.append({
+            "platform": CHANNEL.id, "platform_label": CHANNEL.label,
+            "key": "held:%s" % day, "state": "held", "group": "held",
+            "title": 'Held for "%s"' % label,
+            "preview": "Held day: no video yet", "image_url": None,
+            "day": day, "due_at": None, "time_window": None,
+            "time_label": None, "sort_minute": None,
+            "hold_reason": 'Held for "%s"' % label, "errors": [],
+        })
     for item_id, rec in (state.get("items") or {}).items():
         shown = display_state(rec, now)
+        if shown == RETIRED:
+            continue   # R14: never publishes, so it has no place on the calendar
         iso = rec.get("publish_at") or (rec.get("uploaded_at") if shown == "live" else None)
         when = parse_instant(iso)
         local = when.astimezone(PACIFIC) if when else None
@@ -2182,7 +2357,7 @@ def calendar_items(profile, now=None):
             "key": item_id,
             "state": shown,
             "group": CALENDAR_GROUPS.get(shown, shown),
-            "title": rec.get("title") or None,
+            "title": display_title(rec) or None,
             "preview": "%s%s" % (CALENDAR_LABELS.get(shown, shown),
                                  " - https://youtu.be/%s" % rec["video_id"]
                                  if rec.get("video_id") else ""),

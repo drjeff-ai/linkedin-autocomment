@@ -195,6 +195,8 @@ def check_moves(state, moves, now, session=None, cfg=None):
                                     % (item_id, yt.utc_z(when)))
         if rec.get("status") == yt.ATTEMPTING:
             raise yt.YouTubeRefused("%s: its upload is not resolved" % item_id)
+        if rec.get("status") == yt.RETIRED:
+            raise yt.YouTubeRefused("%s is retired; it never moves" % item_id)
         if yt.display_state(rec, now) == "live":
             raise yt.YouTubeRefused("%s is public" % item_id)
         if old is not None and old - now < LOCK_AHEAD:
@@ -258,6 +260,11 @@ def apply_moves(profile, cfg, state, moves, session, now, out, dry_run=False,
             "WOULD MOVE" if dry_run else "MOVE", item_id, _label(old, cfg),
             _label(new, cfg), "" if state["items"][item_id].get("video_id")
             else " (not uploaded: state only)"))
+        day = held_day_of(state, cfg, new)
+        if day is not None:
+            out("  %s: %s  (%r), %s takes it" % (
+                "WOULD CLEAR HOLD" if dry_run else "CLEAR HOLD", day.isoformat(),
+                yt.held_dates(state)[day.isoformat()], item_id))
     if dry_run or not checked:
         out("  %d move(s), %d quota unit(s)%s" % (len(checked), units,
                                                   " (dry run)" if dry_run else ""))
@@ -306,6 +313,10 @@ def apply_moves(profile, cfg, state, moves, session, now, out, dry_run=False,
         rec["publish_at"] = new
         rec.setdefault("moves", []).append({"at": yt.utc_z(now), "from": old, "to": new,
                                             "reason": reason})
+        day = held_day_of(state, cfg, new)
+        if day is not None:
+            label = yt.clear_hold(state, day)
+            out("  HOLD CLEARED: %s  (%r), %s takes it" % (day.isoformat(), label, item_id))
         rec["updated_at"] = yt.utc_z(now)
         entry["done"] = True
         yt.save_state(profile, state)
@@ -316,6 +327,21 @@ def apply_moves(profile, cfg, state, moves, session, now, out, dry_run=False,
     state["move_batch"] = None
     yt.save_state(profile, state)
     return summary
+
+
+def held_day_of(state, cfg, iso):
+    """The held local date whose normal slot ``iso`` is, or None (R14). Only a
+    normal slot fills a held day; an extra at ``extra_time`` does not."""
+    when = yt.parse_instant(iso)
+    if when is None:
+        return None
+    day = when.astimezone(cfg.tz).date()
+    if not yt.is_held(state, day):
+        return None
+    for index in range(cfg.per_day):
+        if _utc(yt.slot_time(day, cfg, index)) == _utc(when):
+            return day
+    return None
 
 
 def move_dates(profile, moves, dry_run=False, now=None, api=None, out=print,
@@ -357,7 +383,8 @@ def plan_replan(state, cfg, now):
     original = {m["id"]: m["from"] for m in batch.get("moves", []) if m.get("from")}
     cands = []
     for item_id, rec in state["items"].items():
-        if rec.get("status") == yt.ATTEMPTING or yt.display_state(rec, now) == "live":
+        if rec.get("status") in (yt.ATTEMPTING, yt.RETIRED) \
+                or yt.display_state(rec, now) == "live":
             continue
         if rec.get("topical"):
             # R12: a topical video keeps the date Jeff gave it (DEC-092); the
@@ -368,6 +395,9 @@ def plan_replan(state, cfg, now):
         if cur is None or slot is None:
             continue
         if cur - now <= LOCK_AHEAD or slot - now <= LOCK_AHEAD:
+            continue
+        if yt.is_held(state, slot.astimezone(cfg.tz).date()):
+            # R14: a held day is taken; replan never deals it out.
             continue
         cands.append((rec, slot))
     cache = {}
@@ -490,6 +520,8 @@ def _fill(profile, cfg, state, session, now, out, dry_run):
     targets = yt.link_targets(state)
     result = {"filled": [], "state_only": [], "left": [], "units": 0, "stopped": None}
     for rec in _soonest(state):
+        if rec.get("status") == yt.RETIRED:
+            continue   # R14: a retired video's text is never touched again
         desc, pin = rec.get("description"), rec.get("pinned_comment")
         if yt.LINK_MARK not in (desc or "") and yt.LINK_MARK not in (pin or ""):
             continue
@@ -708,7 +740,7 @@ def pinned_candidates(state, store, now):
     for rec in _soonest(state):
         if not rec.get("pinned_comment") or not rec.get("video_id"):
             continue
-        if rec.get("pinned_skipped"):
+        if rec.get("pinned_skipped") or rec.get("status") == yt.RETIRED:
             continue
         when = yt.parse_instant(rec.get("publish_at") or rec.get("uploaded_at"))
         if when is None or when > now:
@@ -930,23 +962,25 @@ def next_normal_slot(slot, cfg):
     raise ValueError("%s is not a normal slot" % yt.utc_z(slot))
 
 
-def next_date(cfg, now, mode):
+def next_date(cfg, now, mode, holds=()):
     """"Next" (DEC-092(3)): the earliest local date whose slot for ``mode``
     (the normal slot for a bump, the extra time for an extra) is at least 2
-    hours away."""
+    hours away. A bump's "next" skips held days (``holds``, R14): only an
+    explicit date may land on one."""
     day = now.astimezone(cfg.tz).date()
     for _ in range(366):
         when = extra_time(day, cfg) if mode == MODE_EXTRA else yt.slot_time(day, cfg, 0)
-        if when - now >= LOCK_AHEAD:
+        if when - now >= LOCK_AHEAD and not (mode == MODE_BUMP
+                                             and day.isoformat() in holds):
             return day
         day += timedelta(days=1)
     raise yt.YouTubeRefused("no date within a year has a slot 2 hours away")
 
 
-def resolve_date(date, cfg, now, mode):
+def resolve_date(date, cfg, now, mode, holds=()):
     """A local date from ``"next"``, ``"YYYY-MM-DD"`` or a date."""
     if date is None or date == NEXT:
-        return next_date(cfg, now, mode)
+        return next_date(cfg, now, mode, holds)
     if isinstance(date, datetime):
         raise yt.YouTubeRefused("date must be a day, not a time: %r" % (date,))
     if hasattr(date, "year") and hasattr(date, "day"):
@@ -963,6 +997,8 @@ def _check_target(rec, now):
     item_id = rec["id"]
     if rec.get("status") == yt.ATTEMPTING:
         raise yt.YouTubeRefused("%s: its upload is not resolved" % item_id)
+    if rec.get("status") == yt.RETIRED:
+        raise yt.YouTubeRefused("%s is retired; it never moves" % item_id)
     if rec.get("status") not in (yt.QUEUED, yt.UPLOADED):
         raise yt.YouTubeRefused("%s is %s; only a queued or scheduled video can be moved"
                                 % (item_id, rec.get("status")))
@@ -1007,9 +1043,14 @@ def plan_bump(state, cfg, item_id, date, now):
     shifts as a whole. The item's own old slot counts as free, so moving an
     already-scheduled item forward closes its gap from ``date`` onward only.
     Extra-time items are not moved. ``moves`` is ``[(id, old_iso, new_iso)]``,
-    others only (DEC-092(2))."""
+    others only (DEC-092(2)).
+
+    R14: a held day is taken. The cascade steps over it (so it never ends
+    there), and "next" skips it. An explicit ``date`` on a held day is
+    allowed; the move clears the hold (:func:`apply_moves`)."""
     rec = _target(state, item_id, now)
-    slot = yt.slot_time(resolve_date(date, cfg, now, MODE_BUMP), cfg, 0)
+    holds = yt.held_dates(state)
+    slot = yt.slot_time(resolve_date(date, cfg, now, MODE_BUMP, holds), cfg, 0)
     if slot - now < LOCK_AHEAD:
         raise yt.YouTubeRefused("%s is under 2 hours away; nothing before that "
                                 "can be bumped onto" % yt.utc_z(slot))
@@ -1019,6 +1060,8 @@ def plan_bump(state, cfg, item_id, date, now):
     moves, cur = [], slot
     while _utc(cur) in held:
         nxt = next_normal_slot(cur, cfg)
+        while nxt.astimezone(cfg.tz).date().isoformat() in holds:
+            nxt = yt.slot_time(nxt.astimezone(cfg.tz).date() + timedelta(days=1), cfg, 0)
         holder = held[_utc(cur)]
         moves.append((holder, yt.utc_z(cur), yt.utc_z(nxt)))
         cur = nxt
@@ -1170,6 +1213,48 @@ def move_item(profile, item_id, mode, date=NEXT, dry_run=False, now=None, api=No
     return yt._run(profile, "move", dry_run, out, body)
 
 
+def _apply_date_lines(profile, cfg, state, api, now, out, dry_run, summary):
+    """R14: each queued item with a ``Date: YYYY-MM-DD`` line not yet applied
+    is bumped onto that date's normal slot, once (``date_applied_at``). A held
+    or free day moves nothing else. A date that is past or inside the 2-hour
+    lock, or a move that is refused, is held: printed ``HELD: ...``, stored as
+    ``date_held`` for Needs attention, and tried again on the next run.
+    Returns True when a move started and stopped part way."""
+    failed = False
+    todo = sorted((i for i, r in state["items"].items() if yt.date_pending(r)),
+                  key=lambda i: yt._order_key(i, prefix=cfg.item_prefix))
+    for item_id in todo:
+        rec = state["items"][item_id]
+        out("  DATE %s: %s" % (rec["date"], item_id))
+        try:
+            day = resolve_date(rec["date"], cfg, now, MODE_BUMP)
+            if yt.slot_time(day, cfg, 0) - now < LOCK_AHEAD:
+                raise yt.YouTubeRefused("%s is past or under 2 hours away; change the "
+                                        "Date line or use Move…" % rec["date"])
+            one = {}
+            session = _Session(profile, cfg, api, now, use_reserve=True)
+            code = _move_locked(profile, cfg, state, session, api, now, out, item_id,
+                                MODE_BUMP, day, dry_run, one)
+        except yt.YouTubeRefused as exc:
+            out("  HELD: %s  Date: %s was not applied (%s); the normal run leaves it "
+                "alone until it is" % (item_id, rec["date"], exc))
+            summary["held"].append((item_id, str(exc)))
+            if not dry_run and rec.get("date_held") != str(exc):
+                rec["date_held"] = str(exc)
+                yt.save_state(profile, state)
+            continue
+        if code != yt.EXIT_OK:
+            failed = True
+            summary["held"].append((item_id, str((one.get("stopped") or {}).get("error"))))
+            continue
+        if not dry_run:
+            rec["date_applied_at"] = yt.utc_z(now)
+            rec.pop("date_held", None)
+            yt.save_state(profile, state)
+        summary["dates_applied"].append(item_id)
+    return failed
+
+
 def apply_priorities(profile, dry_run=False, now=None, api=None, out=print):
     """The daily run's first step (DEC-092(4)): each queued item with a
     ``Priority:`` line not yet applied gets :func:`move_item` ("next" is a
@@ -1182,10 +1267,10 @@ def apply_priorities(profile, dry_run=False, now=None, api=None, out=print):
 
     def body(cfg, summary, tag, refuse):
         state = yt.load_state(profile)
+        summary.update(applied=[], held=[], dates_applied=[])
+        failed = _apply_date_lines(profile, cfg, state, api, now, out, dry_run, summary)
         todo = sorted((i for i, r in state["items"].items() if yt.priority_pending(r)),
                       key=lambda i: yt._order_key(i, prefix=cfg.item_prefix))
-        summary.update(applied=[], held=[])
-        failed = False
         for item_id in todo:
             rec = state["items"][item_id]
             mode = PRIORITY_MODE[rec["priority"]]
@@ -1209,7 +1294,8 @@ def apply_priorities(profile, dry_run=False, now=None, api=None, out=print):
                 yt.save_state(profile, state)
             summary["applied"].append(item_id)
         out("%s: %s %d, held %d" % (tag, "would apply" if dry_run else "applied",
-                                    len(summary["applied"]), len(summary["held"])))
+                                    len(summary["applied"]) + len(summary["dates_applied"]),
+                                    len(summary["held"])))
         return (yt.EXIT_ERROR if failed else yt.EXIT_OK), summary
 
     return yt._run(profile, "priority", dry_run, out, body)

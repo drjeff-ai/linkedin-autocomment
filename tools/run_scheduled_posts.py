@@ -58,6 +58,19 @@ and the channel's publisher lock; none is run by any task or drain:
                       a topical Buffer post (R13, DEC-095): an extra is queued
                       at its slot and sent now, nothing moves; a bump takes the
                       slot and later queued posts shift one slot
+    youtube-hold      --profile P --date YYYY-MM-DD --label TEXT
+    youtube-unhold    --profile P --date YYYY-MM-DD
+                      keep a day free for a video not here yet (R14,
+                      DEC-097); nothing fills a held day by itself
+    youtube-retire    --profile P --item ID [--dry-run]
+                      set a not-yet-public video private with no publish
+                      time and take it out of its playlist; never deleted
+    youtube-title     --profile P --item ID --title TEXT [--dry-run]
+                      change one video's title, verbatim; it wins over
+                      youtube.md from then on
+    youtube-apply-plan --profile P --plan F.json [--dry-run]
+                      a posting plan: retire, moves, holds, titles; refuses
+                      before any call if it does not fit today's quota
     youtube-links     --profile P [--dry-run]   fill [LINK ...] placeholders,
                       then the 3-hour guard; youtube-schedule runs this after
                       uploading
@@ -127,6 +140,7 @@ from linkedin_automation import books  # noqa: E402
 from linkedin_automation import youtube_channel as yt  # noqa: E402
 from linkedin_automation import youtube_engage as ye  # noqa: E402
 from linkedin_automation import youtube_series as ys  # noqa: E402
+from linkedin_automation import youtube_plan as yplan  # noqa: E402
 from linkedin_automation import instagram_channel as ig  # noqa: E402
 
 load_dotenv()
@@ -282,6 +296,35 @@ def _topical_post_command(ap, args, out=print):
     return code
 
 
+def _youtube_plan_command(ap, args, name, out=print):
+    """R14 (DEC-097): held days, retire, title, plan files."""
+    if name in ("hold", "unhold"):
+        if args.date in (None, "next"):
+            ap.error("youtube-%s needs --date YYYY-MM-DD" % name)
+        if name == "hold":
+            if not args.label:
+                ap.error("youtube-hold needs --label")
+            code, _s = yplan.hold(args.profile, args.date, args.label, out=out)
+        else:
+            code, _s = yplan.unhold(args.profile, args.date, out=out)
+        return code
+    if name == "apply-plan":
+        if not args.plan:
+            ap.error("youtube-apply-plan needs --plan")
+        code, _s = yplan.apply_plan(args.profile, args.plan, dry_run=args.dry_run, out=out)
+        return code
+    if not args.item:
+        ap.error("youtube-%s needs --item" % name)
+    if name == "retire":
+        code, _s = yplan.retire(args.profile, args.item, dry_run=args.dry_run, out=out)
+        return code
+    if not args.title:
+        ap.error("youtube-title needs --title")
+    code, _s = yplan.set_title(args.profile, args.item, args.title, dry_run=args.dry_run,
+                               out=out)
+    return code
+
+
 def main():
     _make_output_unicode_safe()
     ap = argparse.ArgumentParser(
@@ -293,7 +336,8 @@ def main():
         "youtube-intake", "youtube-schedule", "youtube-status", "youtube-import",
         "youtube-cutover", "youtube-thumbnails", "youtube-discover", "youtube-watch",
         "youtube-series", "youtube-replan", "youtube-links", "youtube-playlists",
-        "youtube-move",
+        "youtube-move", "youtube-hold", "youtube-unhold", "youtube-retire",
+        "youtube-title", "youtube-apply-plan",
         "youtube-grow", "youtube-find",
         "youtube-draft", "youtube-engage", "youtube-morning", "instagram-from-youtube"])
     ap.add_argument("--csv", help="the content calendar (schedule pass)")
@@ -342,7 +386,8 @@ def main():
     ap.add_argument("--remove", default=None, metavar="CHANNEL_ID",
                     help="youtube-watch: remove this channel")
     ap.add_argument("--title", default="",
-                    help="youtube-watch --add: the channel's title, shown in lists")
+                    help="youtube-watch --add: the channel's title, shown in lists. "
+                         "youtube-title: the new video title, used verbatim")
     ap.add_argument("--limit", type=int, default=5,
                     help="youtube-draft: draft at most N (default 5)")
     ap.add_argument("--redraft", nargs="+", default=None, metavar="KEY",
@@ -366,6 +411,10 @@ def main():
     ap.add_argument("--date", default="next", metavar="YYYY-MM-DD|next",
                     help="youtube-move: the day (default next: the earliest day whose "
                          "slot is 2 hours away)")
+    ap.add_argument("--label", default=None, metavar="TEXT",
+                    help="youtube-hold: what the held day is for")
+    ap.add_argument("--plan", default=None, metavar="F.json",
+                    help="youtube-apply-plan: the plan file")
     ap.add_argument("--window", default=None, metavar="NAME",
                     help="topical-post: the time window (morning, afternoon, "
                          "late_afternoon, evening, night)")
@@ -425,6 +474,8 @@ def main():
                                     ys.MODE_EXTRA if args.extra else ys.MODE_BUMP,
                                     date=args.date, dry_run=args.dry_run, out=out)
             return code
+        if name in ("hold", "unhold", "retire", "title", "apply-plan"):
+            return _youtube_plan_command(ap, args, name, out=out)
         if name == "schedule":
             # R12: `Priority:` lines first, so a topical video is dated and
             # uploaded before the queue is (DEC-092(4)).

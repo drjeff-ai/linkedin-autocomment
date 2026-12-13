@@ -3993,6 +3993,7 @@ function ytpPaint(d) {
     '<li>' + d.new_folders.length + ' new folder(s) not added yet: ' +
     schpEsc(d.new_folders.join(', ')) + '. Press "Check for new videos".</li>');
   if (d.intake_note) lines.push('<li>Could not check the content folders: ' + schpEsc(d.intake_note) + '</li>');
+  (d.attention || []).forEach(t => lines.push('<li>' + schpEsc(t) + '</li>'));
   if (lines.length) {
     box.style.display = '';
     box.innerHTML = '<strong>Needs attention</strong><ul style="margin:0.3rem 0 0 1.1rem">' + lines.join('') + '</ul>';
