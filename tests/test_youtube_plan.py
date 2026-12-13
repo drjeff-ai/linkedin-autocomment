@@ -200,6 +200,11 @@ def test_held_days_reach_the_view_the_calendar_and_status(env):
     lines = []
     yt.status(PROFILE, now=NOW, out=lines.append)
     assert any("held" in x and "Coming" in x and "2026-12-14" in x for x in lines)
+    # the summary still names today's quota day, not the last held day
+    spend_today(123)
+    lines = []
+    yt.status(PROFILE, now=NOW, out=lines.append)
+    assert "quota 123 of 10000 on 2026-12-12 (Pacific)" in lines[-1], lines[-1]
     template = open(os.path.join(REPO_ROOT, "linkedin_automation", "templates",
                                  "dashboard.html"), encoding="utf-8").read()
     assert "(d.attention || []).forEach" in template

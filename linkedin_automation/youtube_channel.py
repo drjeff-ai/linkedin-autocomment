@@ -2191,9 +2191,10 @@ def status(profile, now=None, out=print):
                 if r.get("uploaded_at") else "no date",
                 thumbnail_label(r),
                 "  (%s)" % r["error"] if r.get("error") else ""))
-        for day, label in sorted(held_dates(state).items()):
+        # ``day`` is the quota day printed below; the held day has its own name.
+        for held_on, label in sorted(held_dates(state).items()):
             out("  %-11s %-48s %-12s %s" % ("held", "Held for %r" % label, "-",
-                                             _held_label(day, cfg)))
+                                             _held_label(held_on, cfg)))
         for line in attention_lines(state, cfg, now):
             out("  ATTENTION: %s" % line)
         brands = read_marker(marker_path(cfg))
