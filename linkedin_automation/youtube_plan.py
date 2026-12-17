@@ -531,6 +531,11 @@ def apply_plan(profile, plan_path, dry_run=False, now=None, api=None, out=print)
         summary["moved"] = result["moves"] if dry_run else result["moved"]
         if result["stopped"]:
             return stop(result["stopped"]["error"])
+        if not dry_run:
+            # R15: a plan is Jeff's own placement; a posting line never undoes it.
+            for _day, item_id in plan["calendar"]:
+                ys._posting_done(state["items"][item_id], now)
+            yt.save_state(profile, state)
         out("  3. holds")
         holds = yt.held_dates(state)
         for day, label in acts["holds"]:

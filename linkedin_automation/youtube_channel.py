@@ -46,6 +46,7 @@ from . import platforms
 from . import profile_manager as pm
 from . import publisher_lock
 from . import youtube_api
+from . import youtube_posting
 
 logger = logging.getLogger(__name__)
 
@@ -995,6 +996,13 @@ def date_pending(rec):
             and not rec.get("date_applied_at"))
 
 
+def posting_pending(rec):
+    """A queued item with a posting line (R15) not yet applied. The normal
+    schedule leaves it alone, also when it cannot be placed."""
+    return (rec.get("status") == QUEUED and bool(rec.get("posting_line"))
+            and not rec.get("posting_applied_at"))
+
+
 def assign_dates(state, cfg, now):
     """Date every queued item that has no ``publish_at``, in C-number order:
     each gets the next day with a free slot whose time is at least 15 minutes
@@ -1007,7 +1015,8 @@ def assign_dates(state, cfg, now):
              if r.get("publish_at")}
     todo = sorted((i for i, r in state["items"].items()
                    if r.get("status") == QUEUED and not r.get("publish_at")
-                   and not priority_pending(r) and not date_pending(r)),
+                   and not priority_pending(r) and not date_pending(r)
+                   and not posting_pending(r)),
                   key=_prefix_key(cfg.item_prefix))
     assigned = []
     day = now.astimezone(cfg.tz).date()
@@ -1472,13 +1481,16 @@ def intake(profile, dry_run=False, now=None, out=print):
         names, messages = find_item_folders(cfg.content_root, cfg.item_prefix)
         for m in messages:
             out("  " + m)
-        new, known, skipped, prioritized = [], [], [], []
+        new, known, skipped, prioritized, posted = [], [], [], [], []
         for item_id in names:
             if item_id in state["items"]:
                 known.append(item_id)
                 out("  KNOWN (%s): %s" % (display_state(state["items"][item_id], now), item_id))
-                if _pick_up_priority(state["items"][item_id], cfg, out, dry_run):
+                changed = _pick_up_priority(state["items"][item_id], cfg, out, dry_run)
+                if changed:
                     prioritized.append(item_id)
+                if _pick_up_posting_line(state["items"][item_id], cfg, now, out, dry_run):
+                    posted.append(item_id)
                 continue
             folder = os.path.join(cfg.content_root, item_id)
             fields, reason = read_item_folder(folder, cfg.video_suffix, cfg.metadata_format,
@@ -1490,6 +1502,7 @@ def intake(profile, dry_run=False, now=None, out=print):
             note = fields.pop("date_note", None)
             state["items"][item_id] = new_record(item_id, now, prefix=cfg.item_prefix,
                                                  source_folder=folder, **fields)
+            _pick_up_posting_line(state["items"][item_id], cfg, now, out, False)
             new.append(item_id)
             out("  %s: %s  %r" % ("WOULD ADD" if dry_run else "ADDED", item_id, fields["title"]))
             if note:
@@ -1504,10 +1517,11 @@ def intake(profile, dry_run=False, now=None, out=print):
             if item_id not in new:
                 out("  %s: %s  %s" % ("WOULD SET SERIES" if dry_run else "SERIES SET",
                                       item_id, _series_label(state["items"][item_id])))
-        if (new or series or prioritized) and not dry_run:
+        if (new or series or prioritized or posted) and not dry_run:
             save_state(profile, state)
         summary.update(new=new, known=known, skipped=skipped,
-                       series=[i for i, _d in series], prioritized=prioritized)
+                       series=[i for i, _d in series], prioritized=prioritized,
+                       posting_lines=posted)
         out("%s: %s %d, known %d, skipped %d" % (
             tag, "would add" if dry_run else "added", len(new), len(known), len(skipped)))
         return EXIT_OK, summary
@@ -1554,6 +1568,57 @@ def _pick_up_priority(rec, cfg, out, dry_run):
                                         rec["id"], requests["priority"]))
     if not dry_run:
         rec.update(requests)
+    return True
+
+
+def posting_unreadable_message(source):
+    return 'Could not read the posting line: "%s"' % source
+
+
+def _pick_up_posting_line(rec, cfg, now, out, dry_run):
+    """Store the content team's posting line (R15, DEC-099) on one record, or
+    refresh it while it is not yet applied. A video that already has its place
+    (uploaded, or put there with Move...) is marked applied, so the line never
+    moves it; so is one with an explicit ``Date:`` or ``Priority:`` line.
+    Returns True when the record changed (or would)."""
+    if rec.get("posting_applied_at") or rec.get("status") not in (QUEUED, UPLOADED):
+        return False
+    folder = current_item_folder(rec, cfg)
+    text = read_item_text(folder) if folder and os.path.isdir(folder) else None
+    if text is None:
+        return False
+    line = youtube_posting.parse_posting_line(text, now.astimezone(cfg.tz).date())
+    if line is None:
+        if not rec.get("posting_line"):
+            return False
+        if not dry_run:
+            rec.pop("posting_line", None)
+            rec.pop("posting_held", None)
+        return True
+    placed = rec.get("status") == UPLOADED or bool(rec.get("topical"))
+    explicit = "Date" if rec.get("date") else "Priority" if rec.get("priority") else None
+    if not placed and not explicit and rec.get("posting_line") == line:
+        return False
+    if placed:
+        note = "already placed; the posting line does not move it"
+    elif explicit:
+        note = "the %s: line wins over the posting line" % explicit
+    elif "unreadable" in line:
+        note = posting_unreadable_message(line["unreadable"])
+    else:
+        note = "%s on %s%s (the daily run places it once)" % (
+            "extra" if line["mode"] == youtube_posting.MODE_EXTRA else "normal",
+            ", else ".join(line["dates"]), " at the latest" if line["deadline"] else "")
+    out("  %s: %s  %s" % ("WOULD SET POSTING LINE" if dry_run else "POSTING LINE",
+                          rec["id"], note))
+    logger.info("%s: posting line: %s", rec["id"], note)
+    if not dry_run:
+        rec["posting_line"] = line
+        rec.pop("posting_held", None)
+        if placed or explicit:
+            rec["posting_applied_at"] = utc_z(now)
+        elif "unreadable" in line:
+            rec["posting_held"] = note
     return True
 
 
@@ -1749,7 +1814,8 @@ def schedule(profile, max_uploads=None, dry_run=False, now=None, api=None, out=p
             save_state(profile, state)
         dated = sorted((i for i, r in state["items"].items()
                         if r.get("status") == QUEUED and r.get("publish_at")
-                        and not priority_pending(r) and not date_pending(r)),
+                        and not priority_pending(r) and not date_pending(r)
+                        and not posting_pending(r)),
                        key=lambda i: (state["items"][i]["publish_at"],
                                       _order_key(i, prefix=cfg.item_prefix)))
         summary.update(dated=assigned, uploaded=[], skipped=[], stopped=None, remaining=[],
@@ -2167,6 +2233,8 @@ def attention_lines(state, cfg, now):
         if date_pending(rec) and rec.get("date_held"):
             lines.append("HELD: %s  Date: %s was not applied (%s)"
                          % (item_id, rec["date"], rec["date_held"]))
+        if posting_pending(rec) and rec.get("posting_held"):
+            lines.append("HELD: %s  %s" % (item_id, rec["posting_held"]))
     return lines
 
 

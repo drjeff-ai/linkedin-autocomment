@@ -37,6 +37,7 @@ from . import platforms
 from . import post_store
 from . import youtube_api
 from . import youtube_channel as yt
+from . import youtube_posting
 
 logger = logging.getLogger(__name__)
 
@@ -1148,6 +1149,7 @@ def _move_locked(profile, cfg, state, session, api, now, out, item_id, mode,
         return yt.EXIT_OK
     rec = state["items"][item_id]
     rec[TOPICAL_FIELD] = {"mode": mode, "at": yt.utc_z(now)}
+    _posting_done(rec, now)
     rec["updated_at"] = yt.utc_z(now)
     yt.save_state(profile, state)
     if uploaded:
@@ -1213,6 +1215,110 @@ def move_item(profile, item_id, mode, date=NEXT, dry_run=False, now=None, api=No
     return yt._run(profile, "move", dry_run, out, body)
 
 
+def _posting_done(rec, now):
+    """The item has its place: its posting line (R15) is never applied again."""
+    if rec.get("posting_line") and not rec.get("posting_applied_at"):
+        rec["posting_applied_at"] = yt.utc_z(now)
+    rec.pop("posting_held", None)
+
+
+def _deadline_target(state, cfg, item_id, last, now):
+    """``(mode, day)`` for a "Post by" line: the latest normal day up to ``last``
+    that is free or held for this video, else an extra on the earliest day."""
+    today = now.astimezone(cfg.tz).date()
+    days = [today + timedelta(days=n) for n in range((last - today).days + 1)]
+    others = {"items": {i: r for i, r in state["items"].items() if i != item_id}}
+    taken = yt.held_days(others, cfg.tz)
+    holds = yt.held_dates(state)
+    title = (yt.display_title(state["items"][item_id]) or "").strip().casefold()
+    for day in reversed(days):
+        label = holds.get(day.isoformat())
+        if not taken[day] and yt.slot_time(day, cfg, 0) - now >= LOCK_AHEAD \
+                and (label is None or label.strip().casefold() == title):
+            return MODE_BUMP, day
+    holders = _holders(state, item_id)
+    for day in days:
+        when = extra_time(day, cfg)
+        if when - now >= LOCK_AHEAD and _utc(when) not in holders:
+            return MODE_EXTRA, day
+    return None
+
+
+def _posting_target(state, cfg, item_id, line, now):
+    """``(mode, day)`` where the posting line puts the item now, or None when
+    none of its days is still possible."""
+    dates = [resolve_date(d, cfg, now, MODE_BUMP) for d in line["dates"]]
+    if line["deadline"]:
+        return _deadline_target(state, cfg, item_id, dates[0], now)
+    extra = line["mode"] == youtube_posting.MODE_EXTRA
+    holders = _holders(state, item_id)
+    for day in dates:
+        when = extra_time(day, cfg) if extra else yt.slot_time(day, cfg, 0)
+        if when - now >= LOCK_AHEAD and not (extra and _utc(when) in holders):
+            return MODE_EXTRA if extra else MODE_BUMP, day
+    return None
+
+
+def _apply_posting_lines(profile, cfg, state, api, now, out, dry_run, summary):
+    """R15 (DEC-099): each queued item with a posting line not yet applied is
+    placed once, on its day. One with no possible day, or a line that cannot
+    be read, is held and shown in Needs attention. Returns True when a move
+    started and stopped part way."""
+    failed = False
+    todo = sorted((i for i, r in state["items"].items() if yt.posting_pending(r)),
+                  key=lambda i: yt._order_key(i, prefix=cfg.item_prefix))
+
+    def hold(item_id, message):
+        rec = state["items"][item_id]
+        out("  HELD: %s  %s" % (item_id, message))
+        summary["held"].append((item_id, message))
+        if not dry_run and rec.get("posting_held") != message:
+            rec["posting_held"] = message
+            yt.save_state(profile, state)
+
+    for item_id in todo:
+        rec = state["items"][item_id]
+        line = rec["posting_line"]
+        explicit = "Date" if rec.get("date") else "Priority" if rec.get("priority") else None
+        if explicit:
+            out("  NOTE: %s  the %s: line wins over the posting line" % (item_id, explicit))
+            if not dry_run:
+                _posting_done(rec, now)
+                yt.save_state(profile, state)
+            continue
+        if "unreadable" in line:
+            hold(item_id, yt.posting_unreadable_message(line["unreadable"]))
+            continue
+        target = _posting_target(state, cfg, item_id, line, now)
+        if target is None:
+            hold(item_id, 'Posting date passed: "%s". Check with the content team, '
+                          'then use Move\u2026' % line["source"])
+            continue
+        mode, day = target
+        out("  POSTING LINE %s %s: %s" % ("extra" if mode == MODE_EXTRA else "normal",
+                                         day.isoformat(), item_id))
+        slot = extra_time(day, cfg) if mode == MODE_EXTRA else yt.slot_time(day, cfg, 0)
+        if yt.parse_instant(rec.get("publish_at")) != _utc(slot):
+            one = {}
+            session = _Session(profile, cfg, api, now, use_reserve=True)
+            try:
+                code = _move_locked(profile, cfg, state, session, api, now, out,
+                                    item_id, mode, day, dry_run, one)
+            except yt.YouTubeRefused as exc:
+                hold(item_id, "The posting line was not applied (%s)" % exc)
+                continue
+            if code != yt.EXIT_OK:
+                failed = True
+                summary["held"].append((item_id,
+                                        str((one.get("stopped") or {}).get("error"))))
+                continue
+        if not dry_run:
+            _posting_done(state["items"][item_id], now)
+            yt.save_state(profile, state)
+        summary["posting_applied"].append(item_id)
+    return failed
+
+
 def _apply_date_lines(profile, cfg, state, api, now, out, dry_run, summary):
     """R14: each queued item with a ``Date: YYYY-MM-DD`` line not yet applied
     is bumped onto that date's normal slot, once (``date_applied_at``). A held
@@ -1267,7 +1373,7 @@ def apply_priorities(profile, dry_run=False, now=None, api=None, out=print):
 
     def body(cfg, summary, tag, refuse):
         state = yt.load_state(profile)
-        summary.update(applied=[], held=[], dates_applied=[])
+        summary.update(applied=[], held=[], dates_applied=[], posting_applied=[])
         failed = _apply_date_lines(profile, cfg, state, api, now, out, dry_run, summary)
         todo = sorted((i for i, r in state["items"].items() if yt.priority_pending(r)),
                       key=lambda i: yt._order_key(i, prefix=cfg.item_prefix))
@@ -1293,8 +1399,12 @@ def apply_priorities(profile, dry_run=False, now=None, api=None, out=print):
                 rec["priority_applied_at"] = yt.utc_z(now)
                 yt.save_state(profile, state)
             summary["applied"].append(item_id)
+        # R15: posting lines after the explicit Date: and Priority: lines.
+        failed = _apply_posting_lines(profile, cfg, state, api, now, out, dry_run,
+                                      summary) or failed
         out("%s: %s %d, held %d" % (tag, "would apply" if dry_run else "applied",
-                                    len(summary["applied"]) + len(summary["dates_applied"]),
+                                    len(summary["applied"]) + len(summary["dates_applied"])
+                                    + len(summary["posting_applied"]),
                                     len(summary["held"])))
         return (yt.EXIT_ERROR if failed else yt.EXIT_OK), summary
 

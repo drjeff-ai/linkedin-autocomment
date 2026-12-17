@@ -1962,6 +1962,27 @@ plan order, budget refusal with no call, dry run, rerun). Dropping the held
 check in `assign_dates` turns 1 test red; dropping the retired skip in
 `_fill` turns 1 red.*
 
+*Posting line (R15, D-048, DEC-099), `youtube_posting.py`.* The content team
+writes the day as a bold line above the first `##`: `**Posts <Weekday>, <Month>
+<D>[, <YYYY>] ...**` or `**Post by ...**`. `parse_posting_line(text, today)` is
+pure and never guesses: a weekday that disagrees with the date, a date with no
+weekday, or two dates in the span is `unreadable`. "as the second video that
+day" makes it an extra; "If it misses ..., post it <day> or <day>" gives
+fallbacks. Intake stores it as `posting_line` (and re-reads it while it is not
+applied). Video already uploaded, or placed by hand (`topical`), is marked
+`posting_applied_at` at once; an explicit `Date:` or `Priority:` line wins.
+`apply_priorities` applies it after dates and priorities: normal is a
+`move_item` bump onto the first of its days at least 2 hours out; extra takes
+the first such free 17:00; "Post by" takes the latest day up to the deadline
+with no video and no other video's hold, else the earliest free extra. A new
+item uploads straight to that time. A bump pushes later videos, including ones
+placed earlier. No possible day, or unreadable: `posting_held`, shown in Needs
+attention, and neither `assign_dates` nor `schedule` touches the item until the
+line is fixed or it is moved (Move..., `youtube-move`, a plan).
+*Verification anchor (10.13, R15): 2026-12-17, branch `r15-posting-line`;
+`tests/test_youtube_posting.py`, with the real headers in
+`tests/fixtures/youtube_posting/`.*
+
 ### 10.14 Instagram through Buffer (I1, D-030, DEC-071, DEC-072)
 
 Instagram posts (images and Reels) are a Buffer channel, `channels.INSTAGRAM`,
