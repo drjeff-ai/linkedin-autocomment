@@ -1,0 +1,313 @@
+"""R15 (D-048, DEC-099): the content team's posting line in youtube.md.
+
+Google is :class:`TopicalApi` or :class:`NoGoogle`; any socket connect fails
+the test. The files in ``fixtures/youtube_posting`` are the real headers.
+"""
+# ruff: noqa: F811
+import os
+import socket
+import sys
+from datetime import date
+
+import pytest
+
+REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, REPO_ROOT)
+sys.path.insert(0, os.path.join(REPO_ROOT, "tools"))
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+
+from linkedin_automation import youtube_channel as yt  # noqa: E402
+from linkedin_automation import youtube_plan as yplan  # noqa: E402
+from linkedin_automation import youtube_series as ys  # noqa: E402
+from linkedin_automation.youtube_posting import parse_posting_line  # noqa: E402
+from test_youtube_series import (  # noqa: E402,F401
+    NOW, PROFILE, NoGoogle, cfg, dates, env, noon, seed, state)
+from test_youtube_topical import (  # noqa: E402,F401
+    TopicalApi, at, media, moved, queue, scheduled_on_server_for, topical)
+
+FIXTURES = os.path.join(REPO_ROOT, "tests", "fixtures", "youtube_posting")
+TODAY = date(2026, 12, 12)          # NOW is Sat Dec 12, 10:00 PT
+NEW = "TH-099-topical"
+
+
+@pytest.fixture(autouse=True)
+def _no_network(monkeypatch):
+    def refuse(*a, **k):
+        raise AssertionError("a test reached the network")
+    monkeypatch.setattr(socket.socket, "connect", refuse)
+    monkeypatch.setattr(socket, "create_connection", refuse)
+
+
+def parse(text, today=date(2026, 12, 17)):
+    return parse_posting_line("# Heading\n\n%s\n\n## Title\nx\n" % text, today)
+
+
+@pytest.mark.parametrize("name, mode, days, deadline", [
+    ("C-046", "normal", ["2026-12-13"], False),
+    ("C-049", "normal", ["2026-12-27"], False),
+    ("C-050", "normal", ["2027-01-02"], False),
+    ("C-051", "extra", ["2026-12-16", "2026-12-17", "2026-12-18"], False),
+    ("C-052", "extra", ["2026-12-19", "2026-12-20", "2026-12-21"], False),
+    ("C-053", "extra", ["2026-12-17", "2026-12-18"], False),
+    ("C-054", "normal", ["2027-01-04"], False),
+])
+def test_the_real_headers(name, mode, days, deadline):
+    with open(os.path.join(FIXTURES, name + ".md"), encoding="utf-8") as f:
+        got = parse_posting_line(f.read(), date(2026, 12, 17))
+    assert (got["mode"], got["dates"], got["deadline"]) == (mode, days, deadline)
+    assert got["source"].startswith("Posts ")
+
+
+def test_the_at_the_latest_form_without_post_it():
+    got = parse("**Posts Thursday, December 17, 2026.** If it misses Thursday, Friday, "
+                "December 18 at the latest.")
+    assert got["dates"] == ["2026-12-17", "2026-12-18"]
+
+
+def test_post_by_is_a_deadline_with_one_date():
+    got = parse("**Post by Wednesday, December 16, 2026.** The new version starts turning on.")
+    assert got == {"mode": "normal", "dates": ["2026-12-16"], "deadline": True,
+                   "source": "Post by Wednesday, December 16, 2026."}
+
+
+def test_a_missing_year_crosses_the_new_year():
+    got = parse("**Posts Thursday, December 31, as the second video that day.** If it "
+                "misses Thursday, post it Friday, January 1.")
+    assert got["dates"] == ["2026-12-31", "2027-01-01"]
+    assert parse("**Posts Monday, January 4**")["dates"] == ["2027-01-04"]
+
+
+@pytest.mark.parametrize("line", [
+    "**Posts Friday, December 17, 2026.**",                       # weekday mismatch
+    "**Posts soon.**",
+    "**Posts December 17, 2026.**",                               # no weekday
+    "**Posts Thursday, December 17 or Friday, December 18.**",    # two dates
+    "**Posts Thursday, December 17, not December 18.**",
+    "**Posts Thursday, December 17.** If it misses, post it Monday, December 18.",
+    "**Posts Thursday, December 17.** If it misses, post it Friday, December 18 or "
+    "December 19.",
+    "**Posts Thursday, December 17.** If it misses, never after Friday, December 18.",
+    "**Posts Thursday, December 17, 2026.** If it misses Thursday, do not post it on "
+    "Friday, December 18.",
+    "**Posts Thursday, December 17, 2026.** If it misses Thursday, post it Friday, "
+    "December 18; after Saturday, December 19, check with the content team first.",
+    "**Posts Thursday, December 17, 2026.** If it misses Thursday, check with the team "
+    "before you post it after Saturday, December 19.",
+])
+def test_unreadable_lines_quote_the_sentence(line):
+    got = parse(line)
+    assert set(got) == {"unreadable"} and got["unreadable"].startswith("Posts ")
+
+
+@pytest.mark.parametrize("text", [
+    "", "Post: a-vertical-post.mp4", "**Replaces the old tip.**",
+    "## Description\n**Posts Thursday, December 17, 2026.**",
+])
+def test_no_posting_line(text):
+    assert parse_posting_line(text, TODAY) is None
+
+
+# ── intake and apply ────────────────────────────────────────────────────────
+
+def folder(env, name, line, title="A Topical Title"):
+    path = os.path.join(env["content_root"], name)
+    os.makedirs(path, exist_ok=True)
+    open(os.path.join(path, name + "-vertical-post.mp4"), "wb").write(b"x")
+    with open(os.path.join(path, "youtube.md"), "w", encoding="utf-8") as f:
+        f.write("# Heading\n\n%s\n\n## Title\n%s\n\n## Description\nA description.\n\n"
+                "## Tags\nhorror\n" % (line, title))
+
+
+def add(env, line, records=None, holds=None, **kw):
+    """Seed the queue (``queue(3)``: Dec 13-15 at noon), drop a folder, intake."""
+    seed(queue(3) if records is None else records)
+    if holds:
+        st = state()
+        st[yt.HELD_FIELD] = holds
+        yt.save_state(PROFILE, st)
+    folder(env, NEW, line, **kw)
+    code, _s = yt.intake(PROFILE, now=NOW, out=env["out"])
+    assert code == 0, env["lines"]
+
+
+def run(env, now=NOW):
+    api = TopicalApi(env)
+    scheduled_on_server_for(api, [r for r in state()["items"].values() if r.get("video_id")])
+    code, summary = ys.apply_priorities(PROFILE, now=now, api=api, out=env["out"])
+    assert code == 0, env["lines"]
+    return api, summary
+
+
+def rec():
+    return state()["items"][NEW]
+
+
+def assert_uploaded_at(api, when):
+    """Uploaded once, straight to its place: no move of the new video."""
+    assert [b["status"]["publishAt"] for _m, b in api.uploads] == [when]
+    assert rec()["publish_at"] == when and rec()["posting_applied_at"]
+    assert not yt.posting_pending(rec())
+
+
+def test_normal_takes_its_day_and_pushes_the_queue(env, moved):
+    add(env, "**Posts Sunday, December 13, 2026.**")
+    assert yt.posting_pending(rec())
+    assert yt.assign_dates(state(), cfg(), NOW) == []
+    api, summary = run(env)
+    assert summary["posting_applied"] == [NEW]
+    assert_uploaded_at(api, noon(12, 13))
+    assert dates()["TH-001-v1"] == noon(12, 14) and dates()["TH-003-v3"] == noon(12, 16)
+
+
+def test_normal_takes_its_held_day_and_moves_nothing(env, moved):
+    add(env, "**Posts Friday, December 18, 2026** (posting plan).",
+        holds={"2026-12-18": "A Topical Title"})
+    before = dates()
+    api, _s = run(env)
+    assert_uploaded_at(api, noon(12, 18))
+    assert state()[yt.HELD_FIELD] == {}
+    assert {k: v for k, v in dates().items() if k != NEW} == {
+        k: v for k, v in before.items() if k != NEW}
+
+
+@pytest.mark.parametrize("line, expected", [
+    ("**Posts Saturday, December 12, 2026.** If it misses, post it Sunday, December 13.",
+     noon(12, 12)),                                         # noon today is 2 h out: allowed
+    ("**Posts Friday, December 11, 2026.** If it misses, post it Saturday, December 19.",
+     noon(12, 19)),
+    ("**Posts Saturday, December 12, 2026, as the second video that day.**", at(12, 12, 17)),
+    ("**Posts Friday, December 11, 2026, as the second video that day.** If it misses, "
+     "post it Sunday, December 13.", at(12, 13, 17)),
+])
+def test_normal_and_extra_with_fallbacks(env, moved, line, expected):
+    add(env, line)
+    api, _s = run(env)
+    assert_uploaded_at(api, expected)
+
+
+def test_extra_slot_taken_falls_back(env, moved):
+    records = queue(3) + [topical("TH-050-other", at(12, 13, 17), topical={"mode": "extra"})]
+    add(env, "**Posts Sunday, December 13, 2026, as the second video that day.** If it "
+             "misses, post it Monday, December 14.", records=records)
+    state_ = state()
+    state_["items"]["TH-050-other"].update(status=yt.UPLOADED, video_id="v050")
+    yt.save_state(PROFILE, state_)
+    api, _s = run(env)
+    assert_uploaded_at(api, at(12, 14, 17))
+
+
+@pytest.mark.parametrize("holds, expected", [
+    ({"2026-12-17": "A Topical Title"}, noon(12, 17)),      # latest free or own held day
+    ({"2026-12-17": "Another video"}, noon(12, 16)),        # someone else's hold is skipped
+    ({}, noon(12, 17)),
+])
+def test_deadline_takes_the_latest_free_day(env, moved, holds, expected):
+    add(env, "**Post by Thursday, December 17, 2026.**", holds=holds)
+    api, _s = run(env)
+    assert_uploaded_at(api, expected)
+    assert dates()["TH-001-v1"] == noon(12, 13)
+
+
+def test_deadline_with_no_free_day_is_an_extra_on_the_earliest(env, moved):
+    add(env, "**Post by Monday, December 14, 2026.**",
+        holds={"2026-12-12": "Another video"})
+    api, _s = run(env)
+    assert_uploaded_at(api, at(12, 12, 17))
+    assert dates()["TH-001-v1"] == noon(12, 13)
+
+
+@pytest.mark.parametrize("line, message", [
+    ("**Posts Thursday, December 10, 2026.** If it misses, post it Friday, December 11.",
+     'Posting date passed: "Posts Thursday, December 10, 2026.". Check with the content '
+     "team, then use Move\u2026"),
+    ("**Post by Friday, December 11, 2026.**",
+     'Posting date passed: "Post by Friday, December 11, 2026.". Check with the content '
+     "team, then use Move\u2026"),
+    ("**Posts Sunday, December 14, 2026.**",
+     'Could not read the posting line: "Posts Sunday, December 14, 2026."'),
+])
+def test_nothing_feasible_or_unreadable_places_nothing_and_holds(env, moved, line, message):
+    add(env, line)
+    before = dates()
+    code, summary = ys.apply_priorities(PROFILE, now=NOW, api=NoGoogle(), out=env["out"])
+    assert code == 0 and summary["held"] == [(NEW, message)], env["lines"]
+    assert dates() == before and yt.posting_pending(rec())
+    assert "HELD: %s  %s" % (NEW, message) in yt.attention_lines(state(), cfg(), NOW)
+    api = TopicalApi(env)
+    yt.schedule(PROFILE, now=NOW, api=api, out=env["out"])
+    assert api.uploads == [] and dates()[NEW] is None
+
+
+def test_a_corrected_line_is_read_again(env, moved):
+    add(env, "**Posts Sunday, December 14, 2026.**")
+    folder(env, NEW, "**Posts Monday, December 14, 2026.**")
+    yt.intake(PROFILE, now=NOW, out=env["out"])
+    assert "posting_held" not in rec()
+    api, _s = run(env)
+    assert_uploaded_at(api, noon(12, 14))
+
+
+def test_a_date_line_wins(env, moved):
+    add(env, "Date: 2026-12-19\n\n**Posts Sunday, December 13, 2026.**")
+    assert "posting_line" not in rec() or rec().get("posting_applied_at")
+    assert any("Date: line wins" in x for x in env["lines"])
+    api, _s = run(env)
+    assert [b["status"]["publishAt"] for _m, b in api.uploads] == [noon(12, 19)]
+    assert not yt.posting_pending(rec())
+
+
+def test_applied_once_never_again(env, moved):
+    add(env, "**Posts Sunday, December 13, 2026.**")
+    run(env)
+    st = state()                        # Jeff moves it by hand afterwards
+    st["items"][NEW]["publish_at"] = noon(12, 30)
+    yt.save_state(PROFILE, st)
+    folder(env, NEW, "**Posts Monday, December 14, 2026.**")
+    _code, summary = yt.intake(PROFILE, now=NOW, out=env["out"])
+    assert summary["posting_lines"] == []
+    _api, summary = run(env)
+    assert summary["posting_applied"] == [] and dates()[NEW] == noon(12, 30)
+
+
+def test_a_hand_move_ends_the_posting_line(env, moved):
+    add(env, "**Posts Sunday, December 14, 2026.**")        # unreadable: held
+    api = TopicalApi(env)
+    scheduled_on_server_for(api, [r for r in state()["items"].values() if r.get("video_id")])
+    code, _s = ys.move_item(PROFILE, NEW, ys.MODE_EXTRA, date="2026-12-20", now=NOW,
+                            api=api, out=env["out"])
+    assert code == 0, env["lines"]
+    assert not yt.posting_pending(rec()) and "posting_held" not in rec()
+
+
+def test_a_plan_placement_ends_the_posting_line(env, moved):
+    add(env, "**Posts Sunday, December 13, 2026.**")
+    plan = env["tmp"] / "plan.json"
+    plan.write_text('[{"date": "2026-12-20", "item": "%s"}]' % NEW, encoding="utf-8")
+    code, _s = yplan.apply_plan(PROFILE, str(plan), now=NOW, api=NoGoogle(), out=env["out"])
+    assert code == 0, env["lines"]
+    assert not yt.posting_pending(rec()) and dates()[NEW] == noon(12, 20)
+
+
+@pytest.mark.parametrize("extra", [{}, {"status": "queued", "topical": {"mode": "bump"}}])
+def test_already_placed_items_are_marked_and_left_alone(env, moved, extra):
+    records = queue(3)
+    records[1].update(extra)
+    records[1].pop("video_id") if extra else None
+    name = records[1]["id"]
+    seed(records)
+    folder(env, name, "**Posts Saturday, December 19, 2026.**")
+    yt.intake(PROFILE, now=NOW, out=env["out"])
+    item = state()["items"][name]
+    assert item["posting_applied_at"] and not yt.posting_pending(item)
+    _code, summary = ys.apply_priorities(PROFILE, now=NOW, api=NoGoogle(), out=env["out"])
+    assert summary["posting_applied"] == [] and dates()[name] == noon(12, 14)
+
+
+def test_dry_run_prints_the_placement_and_writes_nothing(env, moved):
+    add(env, "**Posts Sunday, December 13, 2026, as the second video that day.**")
+    before = state()
+    code, _s = ys.apply_priorities(PROFILE, dry_run=True, now=NOW, api=NoGoogle(),
+                                   out=env["out"])
+    assert code == 0 and state() == before
+    assert any("WOULD UPLOAD: %s  publishAt %s" % (NEW, at(12, 13, 17)) in x
+               for x in env["lines"]), env["lines"]
