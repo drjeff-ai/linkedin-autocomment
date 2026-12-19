@@ -1983,6 +1983,17 @@ line is fixed or it is moved (Move..., `youtube-move`, a plan).
 `tests/test_youtube_posting.py`, with the real headers in
 `tests/fixtures/youtube_posting/`.*
 
+*Trend videos (R16, D-049, DEC-101).* `is_trend_item`: a hyphen-separated
+segment of the item id is `trend`, case ignored. Intake stores such an item's
+`Posts` line as an extra with `"trend": true`, so its day and fallbacks are
+17:00 slots and the day's video does not move. A `Post by` line keeps
+`deadline`, gets the same marker, and takes the earliest free extra up to the
+deadline, never a normal day. Intake's note and the `POSTING LINE` output say
+`extra (trend)`. `Date:`, `Priority:`, already-placed items and unreadable lines
+behave as above, and the parser itself is unchanged.
+*Verification anchor (10.13, R16): 2026-12-19, branch `r16-trend-extra`;
+`tests/test_youtube_posting.py`.*
+
 ### 10.14 Instagram through Buffer (I1, D-030, DEC-071, DEC-072)
 
 Instagram posts (images and Reels) are a Buffer channel, `channels.INSTAGRAM`,
