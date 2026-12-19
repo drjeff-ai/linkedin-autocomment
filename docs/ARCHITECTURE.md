@@ -1709,7 +1709,10 @@ state file:
     `## Tags` headings, each running to the next heading of any level; the
     rest of the file (the H1, the `Post: ... Thumbnail: ...` note) is
     ignored. A section given twice is a skip.
-  - Both: the title joined to one line, description paragraphs with their
+  - Both: the title is the first paragraph only (up to the first blank line,
+    DEC-105); later paragraphs are alternates, never uploaded, and intake
+    prints `NOTE: <id> title section has N other paragraph(s), not uploaded`.
+  - Both: that paragraph joined to one line, description paragraphs with their
     indentation removed and joined by one blank line, tags comma separated,
     then the same limits (title 100, description 4,900, tags 500 as YouTube
     counts them).

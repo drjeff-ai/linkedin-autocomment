@@ -454,3 +454,55 @@ def test_teratoma_schedule_dry_run_dates_one_a_day_at_noon_and_calls_nothing(th_
 
 def test_now_is_what_the_dates_test_assumes():
     assert NOW == datetime(2026, 11, 22, 23, 0, tzinfo=timezone.utc)
+
+
+# ── R17b (DEC-105): the title is the first paragraph ────────────────────────
+
+TO010_FIXTURE = os.path.join(os.path.dirname(__file__), "fixtures", "to010_title_youtube.md")
+TO010_TITLE = "Philly's Booing LeBron. Check What They Pay Him #shorts"
+
+
+def test_the_to010_title_is_its_first_paragraph_only():
+    with open(TO010_FIXTURE, encoding="utf-8") as f:
+        fields, reason = parsed(f.read())
+    assert reason is None
+    assert fields["title"] == TO010_TITLE
+    assert fields["title_extra"] == 1
+
+
+@pytest.mark.parametrize("title,want,extra", [
+    ("One line", "One line", None),
+    ("\n\n  Part one\n part two  \n\n", "Part one part two", None),
+    ("The title\n \t\nAlternate\n\nAnother", "The title", 2),
+])
+def test_title_paragraphs_in_both_formats(title, want, extra):
+    sections = "## Title\n%s\n## Description\nd\n## Tags\na\n" % title
+    shorts = ("### YouTube Shorts\n- **Title:** %s\n- **Description:** d\n"
+              "- **Tags:** a\n" % title)
+    for fields, reason in (parsed(sections), yt.metadata_fields(shorts)):
+        assert reason is None
+        assert fields["title"] == want
+        assert fields.get("title_extra") == extra
+
+
+def test_a_long_first_paragraph_is_still_skipped():
+    fields, reason = parsed("## Title\n%s\n\nshort\n## Description\nd\n## Tags\na\n"
+                            % ("x" * 101))
+    assert fields is None and "title is 101 characters" in reason
+
+
+@pytest.mark.parametrize("dry_run", [True, False])
+def test_intake_notes_the_other_paragraphs_and_does_not_store_them(th_env, dry_run):
+    name = th_name(1)
+    md = os.path.join(th_env["content_root"], name, "youtube.md")
+    with open(md, encoding="utf-8") as f:
+        text = f.read()
+    title = th_expected(1)["title"]
+    _write(md, text.replace(title, title + "\n\nOther titles: A · B", 1))
+    lines = []
+    yt.intake(PROFILE, dry_run=dry_run, now=NOW, out=lines.append)
+    note = "  NOTE: %s title section has 1 other paragraph(s), not uploaded" % name
+    assert [x for x in lines if "other paragraph" in x] == [note]
+    if not dry_run:
+        rec = state(th_env)["items"][name]
+        assert rec["title"] == title and "title_extra" not in rec
