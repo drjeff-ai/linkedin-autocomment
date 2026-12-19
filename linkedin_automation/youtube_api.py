@@ -265,6 +265,30 @@ def run_consent(client_secrets_path):
     from google_auth_oauthlib.flow import InstalledAppFlow
     flow = InstalledAppFlow.from_client_secrets_file(str(client_secrets_path),
                                                      scopes=SCOPES)
+    return _run_flow(flow)
+
+
+AUTH_URI = "https://accounts.google.com/o/oauth2/auth"
+
+
+def installed_client_config(client_id, client_secret):
+    """The installed-app client config Google's flow reads, built in memory
+    from a client id and secret (R17, DEC-103(2)). Never written to disk."""
+    return {"installed": {"client_id": client_id, "client_secret": client_secret,
+                          "auth_uri": AUTH_URI, "token_uri": TOKEN_URI,
+                          "redirect_uris": ["http://localhost"]}}
+
+
+def run_consent_with_client(client_id, client_secret):
+    """The installed-app consent with a client held in memory, not a client
+    secrets file. Same scopes and prompt as :func:`run_consent`."""
+    from google_auth_oauthlib.flow import InstalledAppFlow
+    flow = InstalledAppFlow.from_client_config(
+        installed_client_config(client_id, client_secret), scopes=SCOPES)
+    return _run_flow(flow)
+
+
+def _run_flow(flow):
     # offline + consent: Google only issues a refresh token on a fresh consent.
     return flow.run_local_server(port=0, access_type="offline", prompt="consent",
                                  open_browser=True)

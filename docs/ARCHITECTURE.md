@@ -1630,6 +1630,23 @@ upload. A token that records no scopes (teratomahouse's) is built with
 `LEGACY_SCOPES` (`youtube.upload`, `youtube`), the request it sent before.
 `yt.comment_scope_problem(profile)` is the comment gate (§11).
 
+**Credentials from video-publisher (R17, DEC-103).** `youtube_auth.py
+--from-video-publisher` (mutually exclusive with `--client-secrets`) reads
+`<vp_root>/config/accounts.yaml` through `yt.vp_youtube_account(cfg)`: exactly
+one `platform: youtube` account whose `brand` is `vp_brand`, whose
+`channel_id` is the profile's, with non-empty `client_id`, `client_secret` and
+`refresh_token` (the key names video-publisher's `src/config.py` and
+`src/platforms/youtube.py` read). Anything else refuses before a Google call,
+naming account ids and key names only. The credentials are built with
+`LEGACY_SCOPES`, the scopes video-publisher refreshes with, and refreshed. If
+Google refuses the refresh, the installed-app consent runs with a client
+config built in memory (`youtube_api.run_consent_with_client`,
+`InstalledAppFlow.from_client_config`); no secrets file is written. Both
+routes then share the no-refresh-token refusal, the channel check, the store
+and the force-ssl NOTE. On the refresh route the stored scopes are what Google
+reported for the refresh, else `LEGACY_SCOPES`, so the NOTE prints unless
+Google says the token holds force-ssl.
+
 **Missing root (R7).** `intake` and `schedule` refuse before any Google call when `content_root` is not a folder: `content_root <path> is not available. Is Google Drive for desktop running and signed in?` The publishing view shows that line as its intake note.
 
 **Engage reserve (R9, DEC-088).** `schedule` (and its dry run) stops before an upload when today's used units plus `upload_units` plus `thumbnail_units` would exceed `daily_limit - engage_reserve`: `quota: N of L used; next upload would leave under the R kept for comments; stopping`. `0` disables it. Comment, find, draft and discovery checks (`quota_refusal` in `youtube_engage`) ignore it. The publishing view's `uploads_left` counts against `daily_limit - engage_reserve`.
@@ -1639,6 +1656,13 @@ upload. A token that records no scopes (teratomahouse's) is built with
 `per_day`, optional `quota {daily_limit, upload_units, comment_units,
 thumbnail_units, engage_reserve}` (10,000 / 1,600 / 50 / 50 / 1,500 by default) and `category_id` (27). Unknown keys are refused. The
 profile must be registered. `topfive` is publishing-only, automations off.
+`benchwarmer` (Benchwarmer Genius, R17, DEC-103) is publishing-only with
+`automations_enabled: false` set explicitly (absent reads as on), YouTube only,
+no `engagement`: `vp_brand: benchwarmer`, channel `UCFwZMmJ1GQdiizTBf4VPpBw`,
+`content_root: I:/My Drive/ready-to-publish` (the aifilmtools Drive),
+`item_prefix: TO`, `video_suffix: ["-vertical-post.mp4", "-vertical.mp4"]`,
+`metadata_format: title_sections`, noon Pacific, one a day. Its files are
+under the gitignored `data/`; `tests/test_youtube_auth_vp.py` pins the shape.
 Three optional layout keys (V3) say how the profile's content folder is laid
 out; each default is the topfive layout:
 
@@ -1993,6 +2017,9 @@ deadline, never a normal day. Intake's note and the `POSTING LINE` output say
 behave as above, and the parser itself is unchanged.
 *Verification anchor (10.13, R16): 2026-12-19, branch `r16-trend-extra`;
 `tests/test_youtube_posting.py`.*
+
+*Verification anchor (10.13, R17): 2026-12-19, branch `r17-benchwarmer`;
+`tests/test_youtube_auth_vp.py` (Google mocked, network refused).*
 
 ### 10.14 Instagram through Buffer (I1, D-030, DEC-071, DEC-072)
 

@@ -1182,6 +1182,62 @@ def save_token(profile, token):
     write_json_atomic(token_path(profile), token)
 
 
+# ── video-publisher's stored YouTube credentials (read-only, R17) ──────────
+
+VP_ACCOUNTS_RELPATH = os.path.join("config", "accounts.yaml")
+#: The key names video-publisher's own code reads (``src/config.py``
+#: ``REQUIRED_YOUTUBE_FIELDS``, ``src/platforms/youtube.py``
+#: ``get_authenticated_service``). Their values are never printed.
+VP_CREDENTIAL_FIELDS = ("client_id", "client_secret", "refresh_token")
+
+
+def vp_youtube_account(cfg):
+    """``(account id, {client_id, client_secret, refresh_token})`` for the one
+    YouTube account in video-publisher's ``config/accounts.yaml`` whose
+    ``brand`` is ``cfg.vp_brand`` (DEC-103(2)).
+
+    Refuses when the file is missing or not ``{accounts: {id: {...}}}``, when
+    no account or more than one matches, when its ``channel_id`` is not
+    ``cfg.channel_id``, or when a credential field is empty. Messages name
+    account ids, brands, channel ids and key names only, never a value of a
+    credential field. The file is only read."""
+    import yaml
+    path = os.path.join(cfg.vp_root, VP_ACCOUNTS_RELPATH)
+    if not os.path.isfile(path):
+        raise YouTubeRefused("video-publisher has no %s" % path)
+    try:
+        with open(path, encoding="utf-8") as f:
+            raw = yaml.safe_load(f)
+    except (OSError, yaml.YAMLError) as exc:
+        # The parser's message can quote a line of the file, so only its type.
+        raise YouTubeRefused("cannot read %s (%s)" % (path, type(exc).__name__))
+    accounts = raw.get("accounts") if isinstance(raw, dict) else None
+    if not isinstance(accounts, dict):
+        raise YouTubeRefused("%s has no accounts mapping" % path)
+    matches = sorted(str(aid) for aid, acct in accounts.items()
+                     if isinstance(acct, dict) and acct.get("platform") == "youtube"
+                     and acct.get("brand") == cfg.vp_brand)
+    if not matches:
+        raise YouTubeRefused("%s has no youtube account with brand %r"
+                             % (path, cfg.vp_brand))
+    if len(matches) > 1:
+        raise YouTubeRefused("%s has %d youtube accounts with brand %r (%s); "
+                             "expected one" % (path, len(matches), cfg.vp_brand,
+                                               ", ".join(matches)))
+    aid = matches[0]
+    acct = next(a for k, a in accounts.items() if str(k) == aid)
+    if str(acct.get("channel_id") or "").strip() != cfg.channel_id:
+        raise YouTubeRefused("video-publisher account %s is channel %r, not this "
+                             "profile's %s" % (aid, acct.get("channel_id"),
+                                               cfg.channel_id))
+    missing = [k for k in VP_CREDENTIAL_FIELDS
+               if not isinstance(acct.get(k), str) or not acct[k].strip()]
+    if missing:
+        raise YouTubeRefused("video-publisher account %s has no %s"
+                             % (aid, ", ".join(missing)))
+    return aid, {k: acct[k].strip() for k in VP_CREDENTIAL_FIELDS}
+
+
 # ── video-publisher's records (read-only) ───────────────────────────────────
 
 def read_vp(cfg):
