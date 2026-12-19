@@ -452,17 +452,25 @@ def _paragraphs(raw):
 
 def _shorts_text(fields):
     """``{"title", "description", "tags"}`` from each field's raw lines. Title:
-    one line. Description: paragraphs joined by one blank line. Tags: comma
-    separated. A field not in ``fields`` is None."""
+    one line from the first paragraph only (DEC-105), with ``title_extra``
+    counting any later ones. Description: paragraphs joined by one blank line.
+    Tags: comma separated. A field not in ``fields`` is None."""
     title = description = tags = None
+    extra = 0
     if "title" in fields:
-        title = " ".join(" ".join(x.strip() for x in fields["title"]).split()) or None
+        paragraphs = _paragraphs(fields["title"])
+        if paragraphs:
+            title = " ".join(paragraphs[0].split()) or None
+            extra = len(paragraphs) - 1
     if "description" in fields:
         description = "\n\n".join(_paragraphs(fields["description"])) or None
     if "tags" in fields:
         joined = " ".join(x.strip() for x in fields["tags"])
         tags = [t.strip() for t in joined.split(",") if t.strip()] or None
-    return {"title": title, "description": description, "tags": tags}
+    parsed = {"title": title, "description": description, "tags": tags}
+    if extra:
+        parsed["title_extra"] = extra
+    return parsed
 
 
 def parse_title_sections(text):
@@ -537,7 +545,10 @@ def shorts_fields(shorts, missing="YouTube Shorts section has no %s"):
     tag_len = youtube_tags_length(tags)
     if tag_len > TAGS_MAX_TOTAL:
         return None, "tags are %d YouTube-counted characters, over %d" % (tag_len, TAGS_MAX_TOTAL)
-    return {"title": title, "description": description, "tags": tags}, None
+    fields = {"title": title, "description": description, "tags": tags}
+    if shorts.get("title_extra"):
+        fields["title_extra"] = shorts["title_extra"]
+    return fields, None
 
 
 def find_vertical_mp4(folder, suffix=DEFAULT_VIDEO_SUFFIX):
@@ -1556,6 +1567,7 @@ def intake(profile, dry_run=False, now=None, out=print):
                 out("  SKIP (%s): %s" % (reason, item_id))
                 continue
             note = fields.pop("date_note", None)
+            title_extra = fields.pop("title_extra", 0)
             state["items"][item_id] = new_record(item_id, now, prefix=cfg.item_prefix,
                                                  source_folder=folder, **fields)
             _pick_up_posting_line(state["items"][item_id], cfg, now, out, False)
@@ -1564,6 +1576,11 @@ def intake(profile, dry_run=False, now=None, out=print):
             if note:
                 out("  NOTE: %s  %s" % (item_id, note))
                 logger.info("%s: %s: %s", profile, item_id, note)
+            if title_extra:
+                extra_note = ("title section has %d other paragraph(s), not uploaded"
+                              % title_extra)
+                out("  NOTE: %s %s" % (item_id, extra_note))
+                logger.info("%s: %s: %s", profile, item_id, extra_note)
             if fields.get("date"):
                 out("  DATE: %s  Date: %s (the daily run moves it there once)"
                     % (item_id, fields["date"]))
