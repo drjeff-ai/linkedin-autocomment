@@ -1595,6 +1595,13 @@ def _pick_up_posting_line(rec, cfg, now, out, dry_run):
             rec.pop("posting_line", None)
             rec.pop("posting_held", None)
         return True
+    # DEC-101: a trend video is the day's extra, whatever its line says. The
+    # ``trend`` marker records that the rule, not the line, decided that.
+    if "unreadable" not in line and youtube_posting.is_trend_item(rec["id"]):
+        if line["deadline"]:
+            line["trend"] = True
+        elif line["mode"] == youtube_posting.MODE_NORMAL:
+            line.update(mode=youtube_posting.MODE_EXTRA, trend=True)
     placed = rec.get("status") == UPLOADED or bool(rec.get("topical"))
     explicit = "Date" if rec.get("date") else "Priority" if rec.get("priority") else None
     if not placed and not explicit and rec.get("posting_line") == line:
@@ -1607,6 +1614,7 @@ def _pick_up_posting_line(rec, cfg, now, out, dry_run):
         note = posting_unreadable_message(line["unreadable"])
     else:
         note = "%s on %s%s (the daily run places it once)" % (
+            "extra (trend)" if line.get("trend") else
             "extra" if line["mode"] == youtube_posting.MODE_EXTRA else "normal",
             ", else ".join(line["dates"]), " at the latest" if line["deadline"] else "")
     out("  %s: %s  %s" % ("WOULD SET POSTING LINE" if dry_run else "POSTING LINE",

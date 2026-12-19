@@ -68,6 +68,12 @@ def _resolve(match, years):
     return None
 
 
+def is_trend_item(item_id):
+    """True for a trend video (DEC-101): a hyphen-separated segment of the item
+    id is ``trend``, case ignored."""
+    return "trend" in item_id.lower().split("-")
+
+
 def parse_posting_line(header_text, today):
     """None (no posting line), ``{"mode", "dates": [ISO, ...], "deadline",
     "source"}``, or ``{"unreadable": sentence}``. ``dates`` is the posting day,

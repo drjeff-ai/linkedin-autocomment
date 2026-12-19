@@ -1222,16 +1222,17 @@ def _posting_done(rec, now):
     rec.pop("posting_held", None)
 
 
-def _deadline_target(state, cfg, item_id, last, now):
+def _deadline_target(state, cfg, item_id, last, now, extra_only=False):
     """``(mode, day)`` for a "Post by" line: the latest normal day up to ``last``
-    that is free or held for this video, else an extra on the earliest day."""
+    that is free or held for this video, else an extra on the earliest day.
+    ``extra_only`` (a trend video, DEC-101) never takes a normal day."""
     today = now.astimezone(cfg.tz).date()
     days = [today + timedelta(days=n) for n in range((last - today).days + 1)]
     others = {"items": {i: r for i, r in state["items"].items() if i != item_id}}
     taken = yt.held_days(others, cfg.tz)
     holds = yt.held_dates(state)
     title = (yt.display_title(state["items"][item_id]) or "").strip().casefold()
-    for day in reversed(days):
+    for day in [] if extra_only else reversed(days):
         label = holds.get(day.isoformat())
         if not taken[day] and yt.slot_time(day, cfg, 0) - now >= LOCK_AHEAD \
                 and (label is None or label.strip().casefold() == title):
@@ -1249,7 +1250,8 @@ def _posting_target(state, cfg, item_id, line, now):
     none of its days is still possible."""
     dates = [resolve_date(d, cfg, now, MODE_BUMP) for d in line["dates"]]
     if line["deadline"]:
-        return _deadline_target(state, cfg, item_id, dates[0], now)
+        return _deadline_target(state, cfg, item_id, dates[0], now,
+                                extra_only=bool(line.get("trend")))
     extra = line["mode"] == youtube_posting.MODE_EXTRA
     holders = _holders(state, item_id)
     for day in dates:
@@ -1295,8 +1297,10 @@ def _apply_posting_lines(profile, cfg, state, api, now, out, dry_run, summary):
                           'then use Move\u2026' % line["source"])
             continue
         mode, day = target
-        out("  POSTING LINE %s %s: %s" % ("extra" if mode == MODE_EXTRA else "normal",
-                                         day.isoformat(), item_id))
+        label = "extra" if mode == MODE_EXTRA else "normal"
+        if line.get("trend"):
+            label += " (trend)"
+        out("  POSTING LINE %s %s: %s" % (label, day.isoformat(), item_id))
         slot = extra_time(day, cfg) if mode == MODE_EXTRA else yt.slot_time(day, cfg, 0)
         if yt.parse_instant(rec.get("publish_at")) != _utc(slot):
             one = {}

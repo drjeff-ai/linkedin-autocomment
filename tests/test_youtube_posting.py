@@ -7,7 +7,7 @@ the test. The files in ``fixtures/youtube_posting`` are the real headers.
 import os
 import socket
 import sys
-from datetime import date
+from datetime import date, datetime, timezone
 
 import pytest
 
@@ -19,7 +19,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from linkedin_automation import youtube_channel as yt  # noqa: E402
 from linkedin_automation import youtube_plan as yplan  # noqa: E402
 from linkedin_automation import youtube_series as ys  # noqa: E402
-from linkedin_automation.youtube_posting import parse_posting_line  # noqa: E402
+from linkedin_automation.youtube_posting import is_trend_item, parse_posting_line  # noqa: E402
 from test_youtube_series import (  # noqa: E402,F401
     NOW, PROFILE, NoGoogle, cfg, dates, env, noon, seed, state)
 from test_youtube_topical import (  # noqa: E402,F401
@@ -311,3 +311,107 @@ def test_dry_run_prints_the_placement_and_writes_nothing(env, moved):
     assert code == 0 and state() == before
     assert any("WOULD UPLOAD: %s  publishAt %s" % (NEW, at(12, 13, 17)) in x
                for x in env["lines"]), env["lines"]
+
+
+# ── trend videos are the day's extra (R16, DEC-101) ─────────────────────────
+
+TREND = "TH-099-trend-05-gemini"
+
+
+def add_trend(env, line, records=None, holds=None, name=TREND):
+    seed(queue(3) if records is None else records)
+    if holds:
+        st = state()
+        st[yt.HELD_FIELD] = holds
+        yt.save_state(PROFILE, st)
+    folder(env, name, line)
+    code, _s = yt.intake(PROFILE, now=NOW, out=env["out"])
+    assert code == 0, env["lines"]
+
+
+def trec():
+    return state()["items"][TREND]
+
+
+@pytest.mark.parametrize("item_id, expected", [
+    ("C-057-trend-05-gemini-agent", True), ("C-1-Trend-x", True),
+    ("C-060-trending-tools", False), ("C-061-backtrend", False),
+])
+def test_is_trend_item(item_id, expected):
+    assert is_trend_item(item_id) is expected
+
+
+def test_a_trend_item_is_the_extra_and_noon_does_not_move(env, moved):
+    add_trend(env, "**Posts Sunday, December 13, 2026.**")
+    assert trec()["posting_line"]["mode"] == "extra"
+    assert trec()["posting_line"]["trend"] is True
+    assert any("extra (trend) on 2026-12-13" in x for x in env["lines"])
+    before = dates()
+    api, _s = run(env)
+    assert [b["status"]["publishAt"] for _m, b in api.uploads] == [at(12, 13, 17)]
+    assert dates()[TREND] == at(12, 13, 17) and dates()["TH-001-v1"] == noon(12, 13)
+    assert {k: v for k, v in dates().items() if k != TREND} == {
+        k: v for k, v in before.items() if k != TREND}
+    assert any("POSTING LINE extra (trend) 2026-12-13" in x for x in env["lines"])
+    env["lines"].clear()
+    _code, summary = yt.intake(PROFILE, now=NOW, out=env["out"])
+    assert summary["posting_lines"] == []
+
+
+@pytest.mark.parametrize("day, now", [
+    (13, NOW),                                  # 17:00 taken by another video
+    (12, datetime(2026, 12, 12, 23, 30, tzinfo=timezone.utc)),  # 15:30 PT: locked
+])
+def test_a_trend_fallback_is_tried_as_an_extra(env, moved, day, now):
+    records = queue(3) + [topical("TH-050-other", at(12, 13, 17), topical={"mode": "extra"})]
+    add_trend(env, "**Posts %s, December %d, 2026.** If it misses, post it Monday, "
+                   "December 14." % ("Sunday" if day == 13 else "Saturday", day),
+              records=records)
+    st = state()
+    st["items"]["TH-050-other"].update(status=yt.UPLOADED, video_id="v050")
+    yt.save_state(PROFILE, st)
+    api, _s = run(env, now=now)
+    assert [b["status"]["publishAt"] for _m, b in api.uploads] == [at(12, 14, 17)]
+    assert dates()["TH-002-v2"] == noon(12, 14)
+
+
+def test_a_trend_deadline_never_takes_a_free_normal_day(env, moved):
+    add_trend(env, "**Post by Thursday, December 17, 2026.**")   # Dec 16, 17 are free
+    assert trec()["posting_line"]["deadline"] and trec()["posting_line"]["trend"]
+    api, _s = run(env)
+    assert [b["status"]["publishAt"] for _m, b in api.uploads] == [at(12, 12, 17)]
+
+
+def test_a_trend_deadline_with_no_extra_left_is_held(env, moved):
+    records = queue(3) + [topical("TH-050-other", at(12, 12, 17), topical={"mode": "extra"})]
+    add_trend(env, "**Post by Saturday, December 12, 2026.**", records=records)
+    _code, summary = ys.apply_priorities(PROFILE, now=NOW, api=NoGoogle(), out=env["out"])
+    assert [i for i, _m in summary["held"]] == [TREND] and dates()[TREND] is None
+
+
+def test_the_same_plain_line_still_bumps_a_video_that_is_no_trend(env, moved):
+    add(env, "**Posts Sunday, December 13, 2026.**")
+    assert rec()["posting_line"]["mode"] == "normal"
+    assert "trend" not in rec()["posting_line"]
+    run(env)
+    assert dates()[NEW] == noon(12, 13) and dates()["TH-001-v1"] == noon(12, 14)
+
+
+def test_an_already_placed_trend_item_does_not_move(env, moved):
+    records = queue(3) + [topical(TREND, at(12, 20, 17), topical={"mode": "extra"})]
+    add_trend(env, "**Posts Sunday, December 13, 2026.**", records=records)
+    assert not yt.posting_pending(trec())
+    code, summary = ys.apply_priorities(PROFILE, now=NOW, api=NoGoogle(), out=env["out"])
+    assert code == 0 and summary["posting_applied"] == [], env["lines"]
+    assert dates()[TREND] == at(12, 20, 17)
+
+
+@pytest.mark.parametrize("name, line, day", [
+    ("TH-057-trend-05-gemini-agent", "**Posts Sunday, December 20, 2026.**", 20),
+    ("TH-058-trend-06-next", "**Posts Monday, December 21, 2026.**", 21),
+])
+def test_the_c057_and_c058_headers(env, moved, name, line, day):
+    add_trend(env, line, name=name)
+    api, _s = run(env)
+    assert [b["status"]["publishAt"] for _m, b in api.uploads] == [at(12, day, 17)]
+    assert dates()["TH-001-v1"] == noon(12, 13)
