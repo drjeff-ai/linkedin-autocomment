@@ -334,6 +334,12 @@ for the counts.** Files on disk are derived output, never state.
   `-engage` comment paths refuse until the token holds force-ssl, so a token
   minted before 2026-11-26 must re-run this to comment. Uploads keep working on
   an old token, which is always refreshed with the scopes stored in it.
+  For a brand video-publisher already publishes, use its stored credentials
+  instead of a client secrets file:
+  `.venv\Scripts\python.exe tools\youtube_auth.py --profile <p> --from-video-publisher`.
+  It takes the one YouTube account in video-publisher's `config/accounts.yaml`
+  with the profile's `vp_brand` and `channel_id`, tries its refresh token, and
+  opens the consent page with that client only if Google refuses it.
 - `run_scheduled_posts.py youtube-cutover --profile <p> [--dry-run]` takes the
   channel over from video-publisher. It imports its history and lists the brand
   in video-publisher's `config/moved_to_platform.yaml`, after which

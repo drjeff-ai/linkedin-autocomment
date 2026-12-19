@@ -17,6 +17,17 @@ of ``data/``, with the scopes Google granted. Later runs build and refresh
 the token with those stored scopes. Nothing secret is ever printed. Uploading is a separate command
 (``run_scheduled_posts.py youtube-schedule``); this one uploads nothing.
 
+With ``--from-video-publisher`` instead of ``--client-secrets`` (R17,
+DEC-103), the client id, client secret and refresh token come from the one
+``platform: youtube`` account in ``<vp_root>/config/accounts.yaml`` whose
+``brand`` is the profile's ``vp_brand`` and whose ``channel_id`` is the
+profile's. The refresh token is tried first, with the scopes video-publisher
+refreshes it with; if Google refuses it, the browser consent runs with that
+client, built in memory. No client secrets file is written.
+
+    .venv\\Scripts\\python.exe tools\\youtube_auth.py --profile benchwarmer \\
+        --from-video-publisher
+
 Exit codes: 0 stored, 2 refused (config, wrong channel, no refresh token),
 1 a Google call failed.
 """
@@ -50,11 +61,58 @@ def run(profile, client_secrets, api=youtube_api, out=print, now=None):
     try:
         yt.log_paid_call("oauth2 installed-app consent (%s)" % profile, now=now)
         creds = api.run_consent(client_secrets)
-        if not getattr(creds, "refresh_token", None):
-            out("REFUSED: Google returned no refresh token; nothing was stored. "
-                "Remove the app's access at myaccount.google.com/permissions "
-                "and run this again.")
-            return yt.EXIT_REFUSED
+    except youtube_api.YouTubeApiError as exc:
+        out("FAILED: %s; nothing was stored" % exc)
+        return yt.EXIT_ERROR
+    return _verify_and_store(profile, cfg, creds, api, out, now)
+
+
+def run_from_video_publisher(profile, api=youtube_api, out=print, now=None):
+    """Take the brand's stored client and refresh token from video-publisher,
+    verify the channel, store the token (DEC-103(2)). Returns an exit code.
+
+    A refused refresh falls back to the browser consent with the same client,
+    built in memory. Nothing secret is printed or written anywhere but the
+    token file."""
+    now = now or datetime.now(timezone.utc)
+    try:
+        cfg = yt.youtube_config(profile)
+        account_id, vp = yt.vp_youtube_account(cfg)
+    except yt.YouTubeRefused as exc:
+        out("REFUSED: %s" % exc)
+        return yt.EXIT_REFUSED
+    out("Using video-publisher account %s (channel %s)." % (account_id, cfg.channel_id))
+    try:
+        # Built with the scopes video-publisher refreshes this token with
+        # (upload + youtube). Asking for a scope it was never granted would
+        # make Google refuse the refresh with invalid_scope.
+        creds = api.credentials_from_token(dict(vp, scopes=list(youtube_api.LEGACY_SCOPES)))
+        yt.log_paid_call("oauth2 token refresh (%s, video-publisher %s)"
+                         % (profile, account_id), now=now)
+        api.refresh(creds)
+        out("The stored refresh token works.")
+    except youtube_api.YouTubeApiError as exc:
+        out("The stored refresh token was refused (%s). Opening the Google "
+            "consent page. Sign in as the owner of channel %s."
+            % (exc, cfg.channel_id))
+        try:
+            yt.log_paid_call("oauth2 installed-app consent (%s, video-publisher client)"
+                             % profile, now=now)
+            creds = api.run_consent_with_client(vp["client_id"], vp["client_secret"])
+        except youtube_api.YouTubeApiError as exc2:
+            out("FAILED: %s; nothing was stored" % exc2)
+            return yt.EXIT_ERROR
+    return _verify_and_store(profile, cfg, creds, api, out, now)
+
+
+def _verify_and_store(profile, cfg, creds, api, out, now):
+    """The channel check and the store, shared by both routes."""
+    if not getattr(creds, "refresh_token", None):
+        out("REFUSED: Google returned no refresh token; nothing was stored. "
+            "Remove the app's access at myaccount.google.com/permissions "
+            "and run this again.")
+        return yt.EXIT_REFUSED
+    try:
         yt.log_paid_call("channels.list mine (auth channel check, 1 unit)", now=now)
         found = api.my_channel_id(api.build_service(creds))
     except youtube_api.YouTubeApiError as exc:
@@ -82,7 +140,7 @@ def run(profile, client_secrets, api=youtube_api, out=print, now=None):
     return 0
 
 
-def main():
+def main(argv=None):
     for stream in (sys.stdout, sys.stderr):
         try:
             stream.reconfigure(encoding="utf-8", errors="replace")
@@ -91,9 +149,15 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--profile", required=True)
-    ap.add_argument("--client-secrets", required=True,
-                    help="the Google OAuth client secrets .json")
-    args = ap.parse_args()
+    source = ap.add_mutually_exclusive_group(required=True)
+    source.add_argument("--client-secrets",
+                        help="the Google OAuth client secrets .json")
+    source.add_argument("--from-video-publisher", action="store_true",
+                        help="use the brand's client and refresh token from "
+                             "video-publisher's config/accounts.yaml")
+    args = ap.parse_args(argv)
+    if args.from_video_publisher:
+        return run_from_video_publisher(args.profile)
     return run(args.profile, args.client_secrets)
 
 
