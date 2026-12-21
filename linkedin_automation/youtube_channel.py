@@ -16,6 +16,8 @@ video-publisher refuses every brand that is. Jeff adds the brand himself, with
 * ``youtube_state.json``: one record per video, keyed by its source folder name
   (``C-012-ask-first-accept-later``; video-publisher's ``-yt`` suffix dropped).
 * ``quota_ledger.json``: units spent per Pacific date (YouTube's quota day).
+  A profile with a ``quota_group`` uses ``data/_quota/<group>/quota_ledger.json``
+  instead, shared with every profile on the same Google Cloud project (DEC-107).
 * ``oauth_token.json``: the refresh token ``tools/youtube_auth.py`` stores.
   Gitignored with the rest of ``data/``; never printed.
 
@@ -36,7 +38,9 @@ import logging
 import os
 import re
 import sqlite3
+import time
 from collections import Counter
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
@@ -123,7 +127,9 @@ CONFIG_KEYS = {"vp_brand", "vp_root", "channel_id", "content_root",
                # {"one-tip": {"name": "ONE TIP"}}.
                "series_groups",
                # R12 (DEC-092): the time of day an "extra" topical video goes out.
-               "extra_time"}
+               "extra_time",
+               # R18 (DEC-107): profiles on one Google Cloud project share a ledger.
+               "quota_group"}
 REQUIRED_KEYS = ("vp_brand", "vp_root", "channel_id", "content_root",
                  "publish_time", "tz")
 QUOTA_KEYS = {"daily_limit", "upload_units", "comment_units", "thumbnail_units",
@@ -132,6 +138,12 @@ QUOTA_KEYS = {"daily_limit", "upload_units", "comment_units", "thumbnail_units",
 DEFAULT_ENGAGE_RESERVE = 1500
 #: Local time an "extra" topical video publishes (DEC-092(1)).
 DEFAULT_EXTRA_TIME = "17:00"
+#: ``data/_quota/<group>/`` holds a quota group's ledger (R18, DEC-107).
+QUOTA_GROUP_DIR = "_quota"
+QUOTA_GROUP_RE = re.compile(r"[a-z0-9-]+")
+#: How long one read or charge waits for the group ledger's lock, in total.
+#: It is held for one read and one write, so this passes only if a holder hangs.
+GROUP_LOCK_SECONDS = 30
 
 
 class YouTubeRefused(RuntimeError):
@@ -166,6 +178,10 @@ class YouTubeConfig:
     #: Local time of day of an "extra" topical video (R12, DEC-092(1)).
     extra_hour: int = 17
     extra_minute: int = 0
+    #: Profiles with the same group share one quota ledger (R18, DEC-107).
+    quota_group: object = None
+    #: Item prefixes of the other profiles on this ``content_root`` (R18b).
+    sibling_prefixes: tuple = ()
 
 
 def _positive_int(value, where):
@@ -221,6 +237,8 @@ def youtube_config(profile, profile_cfg=None) -> YouTubeConfig:
     em = re.fullmatch(r"(\d{1,2}):(\d{2})", extra.strip()) if isinstance(extra, str) else None
     if not em or int(em.group(1)) > 23 or int(em.group(2)) > 59:
         raise YouTubeRefused("%s.extra_time must be HH:MM, got %r" % (where, extra))
+    group = _quota_group(raw, where)
+    siblings = _sibling_prefixes(profile, raw["content_root"], item_prefix)
     return YouTubeConfig(
         profile=profile,
         vp_brand=raw["vp_brand"].strip(),
@@ -246,7 +264,68 @@ def youtube_config(profile, profile_cfg=None) -> YouTubeConfig:
         metadata_format=metadata_format,
         series_groups=_series_groups(raw.get("series_groups", {}), where),
         extra_hour=int(em.group(1)), extra_minute=int(em.group(2)),
+        quota_group=group, sibling_prefixes=siblings,
     )
+
+
+def _overlay(cfg):
+    """The raw ``scheduled_posting.platforms.youtube`` dict of a config, or {}."""
+    section = (cfg or {}).get("scheduled_posting")
+    overlays = section.get("platforms") if isinstance(section, dict) else None
+    raw = overlays.get(CHANNEL.id) if isinstance(overlays, dict) else None
+    return raw if isinstance(raw, dict) else {}
+
+
+def _root_key(path):
+    return os.path.normcase(os.path.normpath(path.strip()))
+
+
+def _sibling_prefixes(profile, content_root, item_prefix):
+    """The item prefixes of the other registered profiles that read the same
+    content folder. Refuses one with the same prefix: both would take, and
+    publish, every folder (DEC-107(2))."""
+    found = []
+    for other in pm.load_profiles()["profiles"]:
+        if other == profile:
+            continue
+        raw = _overlay(pm.read_stored_config(other))
+        root = raw.get("content_root")
+        if not isinstance(root, str) or not root.strip() \
+                or _root_key(root) != _root_key(content_root):
+            continue
+        prefix = raw.get("item_prefix", DEFAULT_ITEM_PREFIX)
+        if prefix == item_prefix:
+            raise YouTubeRefused(
+                "profiles %s and %s both read %s with item_prefix %r; two profiles may "
+                "share a content_root only with different prefixes"
+                % (profile, other, content_root.strip(), item_prefix))
+        if isinstance(prefix, str) and ITEM_PREFIX_RE.fullmatch(prefix):
+            found.append(prefix)
+    return tuple(found)
+
+
+def _quota_group(raw, where):
+    """The validated ``quota_group``, or None when the key is absent."""
+    if "quota_group" not in raw:
+        return None
+    group = raw["quota_group"]
+    if not isinstance(group, str) or not QUOTA_GROUP_RE.fullmatch(group):
+        raise YouTubeRefused("%s.quota_group must be lower-case letters, digits and "
+                             "\"-\", like \"project-a\", got %r" % (where, group))
+    return group
+
+
+def quota_group_of(profile):
+    """``(group, member profiles)`` for ``profile``: every registered profile
+    whose stored config names the same group, in registration order. ``(None,
+    [profile])`` when it has none."""
+    group = _quota_group(_overlay(pm.get_profile_config(profile)),
+                         "scheduled_posting.platforms.%s" % CHANNEL.id)
+    if group is None:
+        return None, [profile]
+    return group, [p for p in pm.load_profiles()["profiles"]
+                   if p == profile
+                   or _overlay(pm.read_stored_config(p)).get("quota_group") == group]
 
 
 SERIES_GROUP_KEY_RE = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
@@ -315,6 +394,10 @@ def state_path(profile):
 
 def quota_path(profile):
     return os.path.join(channel_dir(profile), QUOTA_NAME)
+
+
+def group_quota_path(group):
+    return os.path.join(pm.DATA_ROOT, QUOTA_GROUP_DIR, group, QUOTA_NAME)
 
 
 def token_path(profile):
@@ -600,11 +683,13 @@ def _prefix_key(prefix):
     return lambda item_id: _order_key(item_id, prefix=prefix)
 
 
-def find_item_folders(root, prefix=DEFAULT_ITEM_PREFIX):
+def find_item_folders(root, prefix=DEFAULT_ITEM_PREFIX, siblings=()):
     """``(<prefix>-NNN folder names in number order, skip messages)``.
     ``ready-to-publish/`` and every folder starting with ``_`` (``_posted/``,
     ``_superseded/``) are skipped as not video folders. Any other name that is
-    not ``<prefix>-NNN-<slug>`` is skipped with its own message."""
+    not ``<prefix>-NNN-<slug>`` is skipped with its own message, except an item
+    folder of a profile that shares the root (``siblings``, its prefixes), which
+    is ignored without one."""
     if not os.path.isdir(root):
         raise YouTubeRefused("content_root %s is not a folder" % root)
     names, messages = [], []
@@ -614,6 +699,8 @@ def find_item_folders(root, prefix=DEFAULT_ITEM_PREFIX):
         if name in SKIP_DIRS or name.startswith("_"):
             messages.append("SKIP (not a video folder): %s/" % name)
         elif c_number(name, prefix) is None:
+            if any(c_number(name, s) is not None for s in siblings):
+                continue
             messages.append("SKIP (not a %s-NNN-<slug> folder): %s/" % (prefix, name))
         else:
             names.append(name)
@@ -1064,23 +1151,115 @@ def quota_day(now):
     return now.astimezone(PACIFIC).date().isoformat()
 
 
-def load_quota(profile):
-    ledger = read_json(quota_path(profile), {"version": 1, "days": {}})
+def _read_ledger(path):
+    ledger = read_json(path, {"version": 1, "days": {}})
     if not isinstance(ledger.get("days"), dict):
-        raise YouTubeRefused("%s has no days object" % quota_path(profile))
+        raise YouTubeRefused("%s has no days object" % path)
     return ledger
 
 
+class GroupLedger(dict):
+    """A quota group's ledger, as last read. Another process can spend from it
+    at any moment, so :func:`quota_used` re-reads the file on every check and
+    :func:`charge` re-reads it under the lock before adding."""
+
+    def __init__(self, group, members):
+        super().__init__()
+        self.group = group
+        self.members = list(members)
+        self.refresh()
+
+    @property
+    def path(self):
+        return group_quota_path(self.group)
+
+    def refresh(self):
+        with _group_lock(self.group):
+            self._read()
+
+    def _read(self):
+        """Read the file, folding in each member not folded in before. Only
+        :func:`charge` writes the result, so a dry run or a status never does."""
+        data = _read_ledger(self.path)
+        done = data.setdefault("migrated", [])
+        for member in self.members:
+            if member not in done:
+                _fold_in(data, member)
+                done.append(member)
+        self.clear()
+        self.update(data)
+
+
+def _fold_in(group_ledger, member):
+    """Add ``member``'s own ledger to the group's, date by date. The member's
+    file is only read, and is unused from then on."""
+    for day, own in _read_ledger(quota_path(member))["days"].items():
+        entry = group_ledger["days"].setdefault(day, {"units": 0, "entries": []})
+        entry["units"] = int(entry.get("units", 0)) + int(own.get("units", 0))
+        entry["entries"] = sorted(
+            entry.get("entries", []) + [dict(e, profile=member)
+                                        for e in own.get("entries", [])],
+            key=lambda e: e.get("at") or "")
+
+
+@contextmanager
+def _group_lock(group):
+    """The group ledger's OS lock, across processes. Waits up to
+    ``GROUP_LOCK_SECONDS`` in total, then refuses. Readers take it too: Windows
+    will not replace a file another process has open."""
+    path = group_quota_path(group)
+    deadline = time.monotonic() + GROUP_LOCK_SECONDS
+    while True:
+        lock = publisher_lock.channel_lock(path, "quota group %s" % group)
+        try:
+            lock.__enter__()
+            break
+        except publisher_lock.PublisherBusy:
+            if time.monotonic() >= deadline:
+                raise YouTubeRefused("the quota ledger of group %s stayed locked for "
+                                     "%d seconds (%s)" % (group, GROUP_LOCK_SECONDS, path))
+            time.sleep(0.02)
+    try:
+        yield
+    finally:
+        lock.__exit__(None, None, None)
+
+
+def load_quota(profile):
+    """The ledger ``profile`` spends from: its own, or its group's."""
+    group, members = quota_group_of(profile)
+    if group is not None:
+        return GroupLedger(group, members)
+    return _read_ledger(quota_path(profile))
+
+
+def group_note(ledger):
+    """`` (group project-a: topfive, blockchainotter)``, or nothing."""
+    if not isinstance(ledger, GroupLedger):
+        return ""
+    return " (group %s: %s)" % (ledger.group, ", ".join(ledger.members))
+
+
 def quota_used(ledger, day):
+    if isinstance(ledger, GroupLedger):
+        ledger.refresh()
+    return _units_on(ledger, day)
+
+
+def _units_on(ledger, day):
     return int((ledger["days"].get(day) or {}).get("units", 0))
 
 
 def quota_refusal(ledger, day, units, limit):
     used = quota_used(ledger, day)
     if used + units > limit:
-        return ("quota: %d of %d units used on %s (Pacific); %d more would "
-                "exceed it" % (used, limit, day, units))
+        return _over_limit(ledger, used, day, units, limit)
     return None
+
+
+def _over_limit(ledger, used, day, units, limit):
+    return ("quota: %d of %d units used on %s (Pacific)%s; %d more would "
+            "exceed it" % (used, limit, day, group_note(ledger), units))
 
 
 def reserve_refusal(ledger, day, cfg, extra=0):
@@ -1091,19 +1270,38 @@ def reserve_refusal(ledger, day, cfg, extra=0):
         return None
     used = quota_used(ledger, day)
     if used + extra + cfg.upload_units + cfg.thumbnail_units > cfg.daily_limit - cfg.engage_reserve:
-        return ("quota: %d of %d used; next upload would leave under the %d kept "
-                "for comments; stopping" % (used, cfg.daily_limit, cfg.engage_reserve))
+        return ("quota: %d of %d used%s; next upload would leave under the %d kept "
+                "for comments; stopping" % (used, cfg.daily_limit, group_note(ledger),
+                                            cfg.engage_reserve))
     return None
 
 
-def charge(profile, ledger, now, units, op, item=None):
-    """Record ``units`` against today's Pacific quota day, before the call."""
+def charge(profile, ledger, now, units, op, item=None, limit=None):
+    """Record ``units`` against today's Pacific quota day, before the call.
+
+    A group ledger is re-read, checked against ``limit`` and written in one
+    hold of its lock. Raises :class:`YouTubeRefused`, with nothing recorded,
+    when another profile's spend since the caller's own check leaves no room."""
     day = quota_day(now)
+    if isinstance(ledger, GroupLedger):
+        with _group_lock(ledger.group):
+            ledger._read()
+            used = _units_on(ledger, day)
+            if limit is not None and used + units > limit:
+                raise YouTubeRefused(_over_limit(ledger, used, day, units, limit))
+            _add_charge(ledger, day, now, units, op, item)
+            ledger["days"][day]["entries"][-1]["profile"] = profile
+            write_json_atomic(ledger.path, ledger)
+        return
+    _add_charge(ledger, day, now, units, op, item)
+    write_json_atomic(quota_path(profile), ledger)
+
+
+def _add_charge(ledger, day, now, units, op, item):
     entry = ledger["days"].setdefault(day, {"units": 0, "entries": []})
     entry["units"] = int(entry.get("units", 0)) + units
     entry.setdefault("entries", []).append(
         {"at": utc_z(now), "op": op, "units": units, "item": item})
-    write_json_atomic(quota_path(profile), ledger)
 
 
 def log_paid_call(endpoint, estimated_cost=0.0, now=None):
@@ -1545,7 +1743,8 @@ def intake(profile, dry_run=False, now=None, out=print):
 
     def body(cfg, summary, tag, refuse):
         state = load_state(profile)
-        names, messages = find_item_folders(cfg.content_root, cfg.item_prefix)
+        names, messages = find_item_folders(cfg.content_root, cfg.item_prefix,
+                                            cfg.sibling_prefixes)
         for m in messages:
             out("  " + m)
         new, known, skipped, prioritized, posted = [], [], [], [], []
@@ -1928,8 +2127,9 @@ def schedule(profile, max_uploads=None, dry_run=False, now=None, api=None, out=p
                 summary["would_upload"].append((item_id, rec["publish_at"]))
                 out("  WOULD UPLOAD: %s  publishAt %s (%s)"
                     % (item_id, rec["publish_at"], _local_label(rec["publish_at"], cfg.tz)))
-            out("%s: would date %d, would upload %d; quota %d of %d on %s"
-                % (tag, len(assigned), n, quota_used(ledger, day), cfg.daily_limit, day))
+            out("%s: would date %d, would upload %d; quota %d of %d%s on %s"
+                % (tag, len(assigned), n, quota_used(ledger, day), cfg.daily_limit,
+                   group_note(ledger), day))
             return EXIT_OK, summary
         return _upload_dated(profile, cfg, state, ledger, dated, max_uploads, now,
                              api, out, summary, tag, refuse)
@@ -2018,7 +2218,17 @@ def upload_item(profile, cfg, state, ledger, item_id, service, api, now, out):
     rec.update(status=ATTEMPTING, attempt_started_at=utc_z(now), error=None,
                updated_at=utc_z(now))
     save_state(profile, state)
-    charge(profile, ledger, now, cfg.upload_units, "videos.insert", item_id)
+    try:
+        charge(profile, ledger, now, cfg.upload_units, "videos.insert", item_id,
+               limit=cfg.daily_limit)
+    except YouTubeRefused as exc:
+        # The group's quota went to another profile (or its ledger stayed
+        # locked). Nothing was sent, so the item is not in doubt.
+        rec.update(status=QUEUED, attempt_started_at=None, error=str(exc),
+                   updated_at=utc_z(now))
+        save_state(profile, state)
+        return {"error": str(exc), "quota": True, "where": "left queued",
+                "thumbnail": None}
     log_paid_call("videos.insert resumable %s, %d quota units, publishAt=%s"
                   % (item_id, cfg.upload_units, rec["publish_at"]), now=now)
     out("  UPLOADING: %s" % item_id)
@@ -2179,7 +2389,12 @@ def set_item_thumbnail(profile, cfg, ledger, rec, service, api, now):
     if reason:
         _record_thumbnail(rec, THUMB_DEFERRED, reason, now)
         return THUMB_DEFERRED
-    charge(profile, ledger, now, cfg.thumbnail_units, "thumbnails.set", rec["id"])
+    try:
+        charge(profile, ledger, now, cfg.thumbnail_units, "thumbnails.set", rec["id"],
+               limit=cfg.daily_limit)
+    except YouTubeRefused as exc:
+        _record_thumbnail(rec, THUMB_DEFERRED, str(exc), now)
+        return THUMB_DEFERRED
     log_paid_call("thumbnails.set %s, %d quota units" % (rec["id"], cfg.thumbnail_units),
                   now=now)
     try:
@@ -2198,7 +2413,8 @@ def _connect(profile, cfg, ledger, now, api):
     log_paid_call("oauth2 token refresh (%s)" % profile, now=now)
     api.refresh(creds)
     service = api.build_service(creds)
-    charge(profile, ledger, now, CHANNEL_CHECK_UNITS, "channels.list")
+    charge(profile, ledger, now, CHANNEL_CHECK_UNITS, "channels.list",
+           limit=cfg.daily_limit)
     log_paid_call("channels.list mine (identity check, 1 unit)", now=now)
     return service, api.my_channel_id(service)
 
@@ -2248,8 +2464,9 @@ def thumbnails(profile, dry_run=False, max_items=None, now=None, api=None, out=p
                 out("  WOULD SET: %s  %s (%d bytes)  %d units"
                     % (item_id, os.path.basename(poster), os.path.getsize(poster),
                        cfg.thumbnail_units))
-            out("%s: would set %d thumbnail(s), %d units; quota %d of %d on %s"
-                % (tag, len(todo), units, quota_used(ledger, day), cfg.daily_limit, day))
+            out("%s: would set %d thumbnail(s), %d units; quota %d of %d%s on %s"
+                % (tag, len(todo), units, quota_used(ledger, day), cfg.daily_limit,
+                   group_note(ledger), day))
             return EXIT_OK, summary
         if not todo:
             out("%s: nothing to set" % tag)
@@ -2347,10 +2564,10 @@ def status(profile, now=None, out=print):
         for line in attention_lines(state, cfg, now):
             out("  ATTENTION: %s" % line)
         brands = read_marker(marker_path(cfg))
-        out("%s: %s; quota %d of %d on %s (Pacific); token %s; video-publisher "
+        out("%s: %s; quota %d of %d%s on %s (Pacific); token %s; video-publisher "
             "marker %s %s" % (
                 tag, _state_lines(state, now), quota_used(ledger, day), cfg.daily_limit,
-                day, "missing" if token_problem(profile) else "present",
+                group_note(ledger), day, "missing" if token_problem(profile) else "present",
                 "lists" if cfg.vp_brand in brands else "does not list", cfg.vp_brand))
         summary.update(counts=dict(Counter(display_state(r, now) for r in items)),
                        quota_used=quota_used(ledger, day))
@@ -2457,7 +2674,10 @@ def publishing_view(profile, now=None):
         "skipped": skipped, "new_folders": new_folders, "intake_note": intake_note,
         "quota": {"day": day, "used": used, "limit": cfg.daily_limit,
                   "upload_units": cfg.upload_units, "uploads_left": left,
-                  "engage_reserve": cfg.engage_reserve},
+                  "engage_reserve": cfg.engage_reserve,
+                  "group": ledger.group if isinstance(ledger, GroupLedger) else None,
+                  "members": ledger.members if isinstance(ledger, GroupLedger)
+                  else [profile]},
         "log_tail": _tail(os.path.join(pm.DATA_ROOT, UPLOAD_LOG_RELPATH),
                           UPLOAD_LOG_TAIL),
     }

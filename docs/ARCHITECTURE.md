@@ -1651,10 +1651,34 @@ Google says the token holds force-ssl.
 
 **Engage reserve (R9, DEC-088).** `schedule` (and its dry run) stops before an upload when today's used units plus `upload_units` plus `thumbnail_units` would exceed `daily_limit - engage_reserve`: `quota: N of L used; next upload would leave under the R kept for comments; stopping`. `0` disables it. Comment, find, draft and discovery checks (`quota_refusal` in `youtube_engage`) ignore it. The publishing view's `uploads_left` counts against `daily_limit - engage_reserve`.
 
+**Quota groups (R18, DEC-107).** YouTube's 10,000 units a day are per Google
+Cloud project, so profiles whose tokens come from one project set the same
+`quota_group` (`[a-z0-9-]+`) and share `data/_quota/<group>/quota_ledger.json`.
+`load_quota` returns a `GroupLedger` for them and a plain dict, as before, for a
+profile with no group. `quota_used` re-reads the group file on every check, so a
+run already open sees what another profile spends. `charge` re-reads, checks the
+daily limit and writes in one hold of the group's OS lock
+(`quota_ledger.json.lock`, waited for at most 30 s in total); a charge refused
+there leaves an upload `queued`, since nothing was sent. The comment reserve is
+checked against the group total, but not inside the lock: two uploads starting
+in the same instant can dip into the reserve, never past the daily limit. Each
+entry names its `profile`. The first charge folds in each member's own ledger
+once (`migrated` lists them), date by date; a profile that joins later is folded
+in then. The per-profile files stay, unused. Reads write no ledger. Status, dry
+runs, refusals and the dashboard panel name the group and its members. The
+project is the number before the `-` in the token's `client_id`: two different
+OAuth clients with the same number spend the same quota.
+
+**Shared content folder (R18b, DEC-107).** Two profiles may read one
+`content_root` only with different `item_prefix` values; config load refuses
+both otherwise, naming them (paths are compared normalized). Intake ignores the
+other profile's `<prefix>-NNN-<slug>` folders without a line. A folder that
+belongs to no profile still gets its `SKIP` line.
+
 **Config.** `scheduled_posting.platforms.youtube` of a profile:
 `vp_brand`, `vp_root`, `channel_id`, `content_root`, `publish_time`, `tz`,
 `per_day`, optional `quota {daily_limit, upload_units, comment_units,
-thumbnail_units, engage_reserve}` (10,000 / 1,600 / 50 / 50 / 1,500 by default) and `category_id` (27). Unknown keys are refused. The
+thumbnail_units, engage_reserve}` (10,000 / 1,600 / 50 / 50 / 1,500 by default), `category_id` (27) and `quota_group`. Unknown keys are refused. The
 profile must be registered. `topfive` is publishing-only, automations off.
 `benchwarmer` (Benchwarmer Genius, R17, DEC-103) is publishing-only with
 `automations_enabled: false` set explicitly (absent reads as on), YouTube only,
@@ -1663,6 +1687,14 @@ no `engagement`: `vp_brand: benchwarmer`, channel `UCFwZMmJ1GQdiizTBf4VPpBw`,
 `item_prefix: TO`, `video_suffix: ["-vertical-post.mp4", "-vertical.mp4"]`,
 `metadata_format: title_sections`, noon Pacific, one a day. Its files are
 under the gitignored `data/`; `tests/test_youtube_auth_vp.py` pins the shape.
+`blockchainotter` (Blockchain Otter, R18b, DEC-107) is the same shape:
+`automations_enabled: false`, no `engagement`, `vp_brand: blockchainotter`,
+channel `UCEEIiYsQOlglxwQ6yHezBgg`, `item_prefix: CO`, its own subfolder of Top
+Five's folder (`content_root: H:/My Drive/ready-to-publish/blockchain-otter`),
+`video_suffix: ["-vertical-post.mp4", "-vertical.mp4"]`, `metadata_format:
+title_sections`, noon Pacific, one a day. `topfive` and `blockchainotter` are
+in `quota_group: project-a`, `benchwarmer` in `project-c`, `teratomahouse` in
+none. `tests/test_youtube_quota_group.py` pins the shape.
 Three optional layout keys (V3) say how the profile's content folder is laid
 out; each default is the topfive layout:
 
@@ -2020,6 +2052,10 @@ deadline, never a normal day. Intake's note and the `POSTING LINE` output say
 behave as above, and the parser itself is unchanged.
 *Verification anchor (10.13, R16): 2026-12-19, branch `r16-trend-extra`;
 `tests/test_youtube_posting.py`.*
+
+*Verification anchor (10.13, R18 and R18b): 2026-12-21, branch
+`r18-quota-group`; `tests/test_youtube_quota_group.py` (Google mocked, four real
+processes charging one group ledger).*
 
 *Verification anchor (10.13, R17): 2026-12-19, branch `r17-benchwarmer`;
 `tests/test_youtube_auth_vp.py` (Google mocked, network refused).*
