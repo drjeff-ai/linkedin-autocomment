@@ -319,7 +319,11 @@ for the counts.** Files on disk are derived output, never state.
   `vp_root`, `channel_id`, `content_root`, `publish_time`, `tz`, `per_day`,
   `quota`, and optionally `item_prefix`, `video_suffix` (a string, or a list of
   suffixes tried in order), `metadata_format` (a string, or a list tried in order) for a content folder not laid out
-  like Top Five's). `intake` and `schedule` refuse when `content_root` is missing
+  like Top Five's, and `quota_group` (for example `"project-a"`) for profiles
+  whose tokens come from the same Google Cloud project: they share one daily
+  quota, kept in `data/_quota/<group>/quota_ledger.json`). Two profiles may
+  read the same `content_root` only with different `item_prefix` values.
+  `intake` and `schedule` refuse when `content_root` is missing
   (Google Drive for desktop not running). It goes through the YouTube Data API, not Buffer
   (`linkedin_automation/youtube_channel.py`, docs/ARCHITECTURE.md §10.13).
 - Dashboard: Scheduled Posting shows a YouTube Shorts panel (queue, runway,

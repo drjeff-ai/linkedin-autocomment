@@ -3984,6 +3984,7 @@ function ytpPaint(d) {
   const q = d.quota || {};
   document.getElementById('ytpQuota').textContent =
     `Quota today: ${q.used} of ${q.limit} used (${q.engage_reserve || 0} kept for comments); room for about ${q.uploads_left} more upload(s).` +
+    (q.group ? ` Shared by ${(q.members || []).join(', ')} (group ${q.group}).` : '') +
     ((c.failed || c.attempting) ? ` ${(c.failed || 0) + (c.attempting || 0)} item(s) failed or unresolved.` : '');
   const box = document.getElementById('ytpAttention');
   const lines = [];

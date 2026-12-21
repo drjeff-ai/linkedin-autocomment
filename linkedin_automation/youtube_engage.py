@@ -725,6 +725,9 @@ class _Google:
         self.api = api
         self.now = now
         self.quota = yt.load_quota(ctx.profile)
+        #: Units this run charged. Not a ledger delta: another profile of the
+        #: same quota group may spend between two reads.
+        self.charged = 0
         self._service = None
 
     def units_left(self):
@@ -735,7 +738,12 @@ class _Google:
                                   self.ctx.cfg.daily_limit)
         if reason:
             raise EngageRefused(reason + "; %s was not called" % op)
-        yt.charge(self.ctx.profile, self.quota, self.now, units, op, item)
+        try:
+            yt.charge(self.ctx.profile, self.quota, self.now, units, op, item,
+                      limit=self.ctx.cfg.daily_limit)
+        except yt.YouTubeRefused as exc:
+            raise EngageRefused("%s; %s was not called" % (exc, op))
+        self.charged += units
         yt.log_paid_call("%s%s, %d quota units" % (op, " " + item if item else "", units),
                          now=self.now)
 
@@ -935,12 +943,11 @@ def grow_watch_list(profile, dry_run=False, max_units=None, now=None, api=None,
             if g.units_left() < units:
                 raise _GrowStop("the day's quota (%d units left, %s needs %d)"
                                 % (g.units_left(), op, units))
-            day = yt.quota_day(now)
-            before = yt.quota_used(g.quota, day)
+            before = g.charged
             try:
                 return g.call(units, op, item, fn, *args, **kwargs)
             finally:
-                spent += yt.quota_used(g.quota, day) - before
+                spent += g.charged - before
 
         def flush():
             if not pending:

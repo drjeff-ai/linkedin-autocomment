@@ -137,7 +137,11 @@ class _Session:
                                           else "the %d kept for comments"
                                           % self.cfg.engage_reserve))
         self._connect()
-        yt.charge(self.profile, self.quota, self.now, units, op, item)
+        try:
+            yt.charge(self.profile, self.quota, self.now, units, op, item,
+                      limit=self.cfg.daily_limit)
+        except yt.YouTubeRefused as exc:
+            raise OverBudget("%s; %s was not called" % (exc, op))
         yt.log_paid_call("%s%s, %d quota units" % (op, " " + item if item else "", units),
                          now=self.now)
         return fn(self._service, *args)
