@@ -2053,6 +2053,24 @@ behave as above, and the parser itself is unchanged.
 *Verification anchor (10.13, R16): 2026-12-19, branch `r16-trend-extra`;
 `tests/test_youtube_posting.py`.*
 
+*One video a day (R19, D-053, DEC-109).* The overlay key `extra_videos` (bool,
+default false, a non-bool is a config error naming the key) decides whether a
+second video may go out on a day. While it is false nothing is ever placed at
+`extra_time`; everything that made an extra makes a bump, decided at apply time
+so stored lines are not rewritten and lines picked up earlier follow the key:
+`_posting_target` places a mode-`extra` line (the phrase or the trend marker)
+and its fallbacks as bumps; `_deadline_target` bumps a trend `Post by` onto the
+earliest day up to the deadline that is not held and whose noon is 2 hours away
+(taken or not), and a non-trend `Post by` keeps the free-day search, else bumps
+onto the latest such day; `apply_priorities` turns `Priority: extra` into a bump;
+`_move_locked` refuses mode `extra` before any call. Notes and `POSTING LINE`
+output say `normal (trend)`. The dashboard Move dialog (the view returns
+`extra_videos`) offers Extra only when the key is true. With the key true every
+R12/R15/R16 behavior above is unchanged (those tests set it).
+*Verification anchor (10.13, R19): 2026-12-22, branch `r19-one-a-day`;
+`tests/test_youtube_one_a_day.py`; reverting `youtube_series.py` turns 10 of its
+tests red.*
+
 *Verification anchor (10.13, R18 and R18b): 2026-12-21, branch
 `r18-quota-group`; `tests/test_youtube_quota_group.py` (Google mocked, four real
 processes charging one group ledger).*

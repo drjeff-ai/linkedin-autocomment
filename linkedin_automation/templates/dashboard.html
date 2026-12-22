@@ -3999,6 +3999,7 @@ function ytpPaint(d) {
     box.style.display = '';
     box.innerHTML = '<strong>Needs attention</strong><ul style="margin:0.3rem 0 0 1.1rem">' + lines.join('') + '</ul>';
   } else { box.style.display = 'none'; box.innerHTML = ''; }
+  ytpExtraVideos = d.extra_videos === true;
   const items = d.items || [];
   document.getElementById('ytpItems').innerHTML = items.length
     ? '<table style="width:100%;font-size:0.8rem;border-collapse:collapse">' +
@@ -4096,14 +4097,16 @@ async function ytpReplan() {
 }
 
 let ytpMoveLast = null;
+let ytpExtraVideos = false;
 
 function ytpMoveOpen(id) {
   ytpMoveLast = null;
   document.getElementById('ytpMovePanel').innerHTML =
     '<div class="schp-card" style="padding:0.6rem 0.8rem"><strong>Move ' + schpEsc(id) + '</strong>' +
     '<div style="margin-top:0.4rem;font-size:0.82rem">' +
-    '<label><input type="radio" name="ytpMoveMode" value="extra" checked> Extra: also publish it on that day, at the extra time. Nothing else moves.</label><br>' +
-    '<label><input type="radio" name="ytpMoveMode" value="bump"> Bump: it takes that day\'s slot, and that video and every later one move a day later.</label></div>' +
+    // DEC-109: Extra is offered only to a profile with extra_videos on.
+    (ytpExtraVideos ? '<label><input type="radio" name="ytpMoveMode" value="extra"> Extra: also publish it on that day, at the extra time. Nothing else moves.</label><br>' : '') +
+    '<label><input type="radio" name="ytpMoveMode" value="bump" checked> Bump: it takes that day\'s slot, and that video and every later one move a day later.</label></div>' +
     '<div style="margin-top:0.4rem;font-size:0.82rem">' +
     '<label><input type="radio" name="ytpMoveWhen" value="next" checked> Next available</label> ' +
     '<label><input type="radio" name="ytpMoveWhen" value="date"> Date: <input type="date" id="ytpMoveDate"></label></div>' +

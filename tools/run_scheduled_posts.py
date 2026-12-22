@@ -404,7 +404,8 @@ def main():
                     help="youtube-move: the item to put out (e.g. TH-029-leave-at-the-scene)")
     ap.add_argument("--extra", action="store_true",
                     help="youtube-move: publish it as an extra at the day's extra_time; "
-                         "nothing else moves")
+                         "nothing else moves. Refused while the profile's "
+                         "extra_videos is off (the default, DEC-109)")
     ap.add_argument("--bump", action="store_true",
                     help="youtube-move: take the day's normal slot; that video and every "
                          "later one move a day later")
