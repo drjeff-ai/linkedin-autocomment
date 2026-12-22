@@ -1098,6 +1098,9 @@ def _move_locked(profile, cfg, state, session, api, now, out, item_id, mode,
     code; raises ``YouTubeRefused`` before any call or write for a refusal."""
     if mode not in MODES:
         raise yt.YouTubeRefused("mode must be 'extra' or 'bump', got %r" % (mode,))
+    if mode == MODE_EXTRA and not cfg.extra_videos:
+        raise yt.YouTubeRefused("%s posts one video a day (extra_videos is off, "
+                                "DEC-109); use --bump" % profile)
     rec = state["items"].get(item_id)
     if rec is None:
         raise yt.YouTubeRefused("no item %s" % item_id)
@@ -1229,18 +1232,33 @@ def _posting_done(rec, now):
 def _deadline_target(state, cfg, item_id, last, now, extra_only=False):
     """``(mode, day)`` for a "Post by" line: the latest normal day up to ``last``
     that is free or held for this video, else an extra on the earliest day.
-    ``extra_only`` (a trend video, DEC-101) never takes a normal day."""
+    ``extra_only`` (a trend video, DEC-101) never takes a normal day.
+
+    While the profile's ``extra_videos`` is off (DEC-109) nothing is an extra:
+    a trend video bumps onto the earliest day up to ``last`` that is not held and
+    whose noon slot is 2 hours away, taken or not; any other video keeps the
+    free-day search and, with none free, bumps onto the latest such day."""
     today = now.astimezone(cfg.tz).date()
     days = [today + timedelta(days=n) for n in range((last - today).days + 1)]
     others = {"items": {i: r for i, r in state["items"].items() if i != item_id}}
     taken = yt.held_days(others, cfg.tz)
     holds = yt.held_dates(state)
     title = (yt.display_title(state["items"][item_id]) or "").strip().casefold()
+    one_a_day = not cfg.extra_videos
+
+    def bumpable(day):
+        return (yt.slot_time(day, cfg, 0) - now >= LOCK_AHEAD
+                and day.isoformat() not in holds)
+
+    if one_a_day and extra_only:
+        return next(((MODE_BUMP, day) for day in days if bumpable(day)), None)
     for day in [] if extra_only else reversed(days):
         label = holds.get(day.isoformat())
         if not taken[day] and yt.slot_time(day, cfg, 0) - now >= LOCK_AHEAD \
                 and (label is None or label.strip().casefold() == title):
             return MODE_BUMP, day
+    if one_a_day:
+        return next(((MODE_BUMP, day) for day in reversed(days) if bumpable(day)), None)
     holders = _holders(state, item_id)
     for day in days:
         when = extra_time(day, cfg)
@@ -1251,12 +1269,14 @@ def _deadline_target(state, cfg, item_id, last, now, extra_only=False):
 
 def _posting_target(state, cfg, item_id, line, now):
     """``(mode, day)`` where the posting line puts the item now, or None when
-    none of its days is still possible."""
+    none of its days is still possible. The stored line is never rewritten: a
+    line with mode ``extra`` is placed as a bump while ``extra_videos`` is off
+    (DEC-109), so lines picked up earlier follow the key."""
     dates = [resolve_date(d, cfg, now, MODE_BUMP) for d in line["dates"]]
     if line["deadline"]:
         return _deadline_target(state, cfg, item_id, dates[0], now,
                                 extra_only=bool(line.get("trend")))
-    extra = line["mode"] == youtube_posting.MODE_EXTRA
+    extra = line["mode"] == youtube_posting.MODE_EXTRA and cfg.extra_videos
     holders = _holders(state, item_id)
     for day in dates:
         when = extra_time(day, cfg) if extra else yt.slot_time(day, cfg, 0)
@@ -1388,6 +1408,8 @@ def apply_priorities(profile, dry_run=False, now=None, api=None, out=print):
         for item_id in todo:
             rec = state["items"][item_id]
             mode = PRIORITY_MODE[rec["priority"]]
+            if mode == MODE_EXTRA and not cfg.extra_videos:
+                mode = MODE_BUMP  # DEC-109: one video a day; "extra" bumps
             session = _Session(profile, cfg, api, now, use_reserve=True)
             one = {}
             out("  PRIORITY %s: %s" % (rec["priority"], item_id))

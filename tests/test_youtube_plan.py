@@ -31,6 +31,14 @@ from test_youtube_topical import (  # noqa: E402,F401
 
 
 @pytest.fixture(autouse=True)
+def _extra_videos_on(env):
+    """These tests cover the DEC-092/099/101 extra path, which exists only
+    while a profile has extra_videos true (DEC-109). The one-a-day default is
+    tested in test_youtube_one_a_day.py."""
+    env["cfg"]["scheduled_posting"]["platforms"]["youtube"]["extra_videos"] = True
+
+
+@pytest.fixture(autouse=True)
 def _no_network(monkeypatch):
     def refuse(*a, **k):
         raise AssertionError("a test reached the network")

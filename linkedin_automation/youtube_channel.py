@@ -128,6 +128,8 @@ CONFIG_KEYS = {"vp_brand", "vp_root", "channel_id", "content_root",
                "series_groups",
                # R12 (DEC-092): the time of day an "extra" topical video goes out.
                "extra_time",
+               # R19 (DEC-109): true lets a second video go out on a day.
+               "extra_videos",
                # R18 (DEC-107): profiles on one Google Cloud project share a ledger.
                "quota_group"}
 REQUIRED_KEYS = ("vp_brand", "vp_root", "channel_id", "content_root",
@@ -180,6 +182,8 @@ class YouTubeConfig:
     extra_minute: int = 0
     #: Profiles with the same group share one quota ledger (R18, DEC-107).
     quota_group: object = None
+    #: One video a day unless true (R19, DEC-109): nothing is placed at extra_time.
+    extra_videos: bool = False
     #: Item prefixes of the other profiles on this ``content_root`` (R18b).
     sibling_prefixes: tuple = ()
 
@@ -237,6 +241,10 @@ def youtube_config(profile, profile_cfg=None) -> YouTubeConfig:
     em = re.fullmatch(r"(\d{1,2}):(\d{2})", extra.strip()) if isinstance(extra, str) else None
     if not em or int(em.group(1)) > 23 or int(em.group(2)) > 59:
         raise YouTubeRefused("%s.extra_time must be HH:MM, got %r" % (where, extra))
+    extra_videos = raw.get("extra_videos", False)
+    if not isinstance(extra_videos, bool):
+        raise YouTubeRefused("%s.extra_videos must be true or false, got %r"
+                             % (where, extra_videos))
     group = _quota_group(raw, where)
     siblings = _sibling_prefixes(profile, raw["content_root"], item_prefix)
     return YouTubeConfig(
@@ -264,7 +272,7 @@ def youtube_config(profile, profile_cfg=None) -> YouTubeConfig:
         metadata_format=metadata_format,
         series_groups=_series_groups(raw.get("series_groups", {}), where),
         extra_hour=int(em.group(1)), extra_minute=int(em.group(2)),
-        quota_group=group, sibling_prefixes=siblings,
+        quota_group=group, extra_videos=extra_videos, sibling_prefixes=siblings,
     )
 
 
@@ -1886,8 +1894,10 @@ def _pick_up_posting_line(rec, cfg, now, out, dry_run):
         note = posting_unreadable_message(line["unreadable"])
     else:
         note = "%s on %s%s (the daily run places it once)" % (
-            "extra (trend)" if line.get("trend") else
-            "extra" if line["mode"] == youtube_posting.MODE_EXTRA else "normal",
+            ("extra" if cfg.extra_videos else "normal") + " (trend)"
+            if line.get("trend") else
+            "extra" if line["mode"] == youtube_posting.MODE_EXTRA and cfg.extra_videos
+            else "normal",
             ", else ".join(line["dates"]), " at the latest" if line["deadline"] else "")
     out("  %s: %s  %s" % ("WOULD SET POSTING LINE" if dry_run else "POSTING LINE",
                           rec["id"], note))
@@ -2669,6 +2679,7 @@ def publishing_view(profile, now=None):
         "held": [{"date": day, "label": label, "pt": _held_label(day, cfg)}
                  for day, label in sorted(held_dates(state).items())],
         "attention": attention_lines(state, cfg, now),
+        "extra_videos": cfg.extra_videos,
         "last_scheduled": last.isoformat() if last else None,
         "runway_days": runway,
         "skipped": skipped, "new_folders": new_folders, "intake_note": intake_note,

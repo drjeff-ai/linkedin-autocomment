@@ -385,7 +385,9 @@ for the counts.** Files on disk are derived output, never state.
   `youtube.md`, and the daily run does it once. From the command line:
   `youtube-move --profile P --item ID (--extra | --bump) [--date YYYY-MM-DD|next]
   [--dry-run]`. An extra goes out the same day at the overlay's `extra_time`
-  (default `"17:00"`) and nothing else moves; a bump takes the day's normal slot
+  (default `"17:00"`) and nothing else moves, but only for a profile whose
+  overlay sets `extra_videos: true` (default false: one video a day, DEC-109;
+  `--extra`, `Priority: extra` and trend videos bump instead); a bump takes the day's normal slot
   and moves that video and every later one a day later.
 - Posting plans (R14, docs/ARCHITECTURE.md §10.13). `youtube-hold --profile P
   --date YYYY-MM-DD --label TEXT` keeps a day free for a video that is not
