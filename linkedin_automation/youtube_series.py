@@ -1389,6 +1389,87 @@ def _apply_date_lines(profile, cfg, state, api, now, out, dry_run, summary):
     return failed
 
 
+def _lead_day(state, cfg, item_id, fragment, now, planned):
+    """The local day a lead-series episode takes (R20, DEC-111): the day after
+    the latest dated item (any status but retired or failed, itself excluded)
+    whose id contains ``fragment``, else, or when that day is past, held or
+    inside the 2-hour lock, the earliest day that is none of those.
+    ``planned`` is ``{id: day}`` for episodes a dry run only planned."""
+    low = fragment.lower()
+    days = [yt.parse_instant(r.get("publish_at")).astimezone(cfg.tz).date()
+            for i, r in state["items"].items()
+            if i != item_id and low in i.lower()
+            and r.get("status") not in (yt.RETIRED, yt.FAILED)
+            and yt.parse_instant(r.get("publish_at")) is not None
+            and i not in planned]
+    days += [d for i, d in planned.items() if i != item_id and low in i.lower()]
+    holds = yt.held_dates(state)
+    day = now.astimezone(cfg.tz).date()
+    if days:
+        day = max(day, max(days) + timedelta(days=1))
+    for _ in range(731):
+        if (yt.slot_time(day, cfg, 0) - now >= LOCK_AHEAD
+                and day.isoformat() not in holds):
+            return day
+        day += timedelta(days=1)
+    raise yt.YouTubeRefused("no day within two years is free for %s" % item_id)
+
+
+def _apply_lead_series(profile, cfg, state, api, now, out, dry_run, summary):
+    """R20 (DEC-111): each queued item of a ``lead_series`` not yet placed is
+    bumped onto the day after the series' latest dated episode, once
+    (``lead_applied_at``), in id order. An item with a ``Date:``, ``Priority:``
+    or posting line follows that line. A refusal is held (``lead_held``, shown
+    in Needs attention) and tried again on the next run. Returns True when a
+    move started and stopped part way."""
+    failed = False
+    planned = {}
+    todo = sorted((i for i, r in state["items"].items() if yt.lead_pending(r, cfg)),
+                  key=lambda i: yt._order_key(i, prefix=cfg.item_prefix))
+    for item_id in todo:
+        rec = state["items"][item_id]
+        explicit = ("Date" if rec.get("date") else "Priority" if rec.get("priority")
+                    else "posting" if rec.get("posting_line") else None)
+        if explicit:
+            out("  NOTE: %s  the %s line wins over the lead series" % (item_id, explicit))
+            if not dry_run:
+                rec["lead_applied_at"] = yt.utc_z(now)
+                rec.pop("lead_held", None)
+                yt.save_state(profile, state)
+            continue
+        fragment = yt.lead_fragment(item_id, cfg)
+        try:
+            day = _lead_day(state, cfg, item_id, fragment, now, planned)
+            out("  LEAD SERIES %s %s: %s" % (fragment, day.isoformat(), item_id))
+            one = {}
+            if yt.parse_instant(rec.get("publish_at")) == _utc(yt.slot_time(day, cfg, 0)):
+                code = yt.EXIT_OK       # already on its day: nothing to move
+            else:
+                session = _Session(profile, cfg, api, now, use_reserve=True)
+                code = _move_locked(profile, cfg, state, session, api, now, out,
+                                    item_id, MODE_BUMP, day, dry_run, one)
+        except yt.YouTubeRefused as exc:
+            message = "The lead series placement was not applied (%s)" % exc
+            out("  HELD: %s  %s" % (item_id, message))
+            summary["held"].append((item_id, message))
+            if not dry_run and rec.get("lead_held") != message:
+                rec["lead_held"] = message
+                yt.save_state(profile, state)
+            continue
+        if code != yt.EXIT_OK:
+            failed = True
+            summary["held"].append((item_id, str((one.get("stopped") or {}).get("error"))))
+            continue
+        planned[item_id] = day
+        if not dry_run:
+            rec = state["items"][item_id]
+            rec["lead_applied_at"] = yt.utc_z(now)
+            rec.pop("lead_held", None)
+            yt.save_state(profile, state)
+        summary["lead_applied"].append(item_id)
+    return failed
+
+
 def apply_priorities(profile, dry_run=False, now=None, api=None, out=print):
     """The daily run's first step (DEC-092(4)): each queued item with a
     ``Priority:`` line not yet applied gets :func:`move_item` ("next" is a
@@ -1401,8 +1482,11 @@ def apply_priorities(profile, dry_run=False, now=None, api=None, out=print):
 
     def body(cfg, summary, tag, refuse):
         state = yt.load_state(profile)
-        summary.update(applied=[], held=[], dates_applied=[], posting_applied=[])
+        summary.update(applied=[], held=[], dates_applied=[], posting_applied=[],
+                       lead_applied=[])
         failed = _apply_date_lines(profile, cfg, state, api, now, out, dry_run, summary)
+        failed = _apply_lead_series(profile, cfg, state, api, now, out, dry_run,
+                                    summary) or failed
         todo = sorted((i for i, r in state["items"].items() if yt.priority_pending(r)),
                       key=lambda i: yt._order_key(i, prefix=cfg.item_prefix))
         for item_id in todo:
@@ -1434,6 +1518,7 @@ def apply_priorities(profile, dry_run=False, now=None, api=None, out=print):
                                       summary) or failed
         out("%s: %s %d, held %d" % (tag, "would apply" if dry_run else "applied",
                                     len(summary["applied"]) + len(summary["dates_applied"])
+                                    + len(summary["lead_applied"])
                                     + len(summary["posting_applied"]),
                                     len(summary["held"])))
         return (yt.EXIT_ERROR if failed else yt.EXIT_OK), summary
