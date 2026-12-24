@@ -13,18 +13,27 @@ from datetime import date
 WEEKDAYS = ("Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday")
 MONTHS = ("January", "February", "March", "April", "May", "June", "July", "August",
           "September", "October", "November", "December")
-_MONTH = "|".join(MONTHS)
-DATE_RE = re.compile(r"\b(%s),\s+(%s)\s+(\d{1,2})\b(?:,\s+(\d{4}))?"
-                     % ("|".join(WEEKDAYS), _MONTH))
+# R20b (DEC-111): full or 3-letter names (full first, so it is the longest
+# match), a month's abbreviation with an optional period, an optional comma
+# after the weekday.
+_WEEKDAY = "|".join(w + "|" + w[:3] for w in WEEKDAYS)
+_MONTH = "|".join(m + "|" + m[:3] + r"\.?" for m in MONTHS)
+DATE_RE = re.compile(r"\b(%s),?\s+(%s)\s+(\d{1,2})\b(?:,\s+(\d{4}))?"
+                     % (_WEEKDAY, _MONTH))
 #: Any "<Month> <D>", to catch a date written without its weekday.
 MONTH_DAY_RE = re.compile(r"\b(?:%s)\s+\d{1,2}\b" % _MONTH)
+PAREN_RE = re.compile(r"\([^()]*\)")
 FIRST_H2_RE = re.compile(r"^##(?!#)", re.MULTILINE)
 BOLD_RE = re.compile(r"\*\*(.+?)\*\*", re.DOTALL)
-POSTING_RE = re.compile(r"(Posts|Post by)\b")
-MISS_RE = re.compile(r"If it misses\b.*?(?:\.(?=\s|$)|$)")
+#: ``Posts``, ``Post by``, or ``Post`` straight before a weekday or month
+#: (``Posted``, ``Postpone`` and the like do not match).
+POSTING_RE = re.compile(r"(?:Posts|Post by)\b|Post (?=(?:%s|%s)\b)" % (_WEEKDAY, _MONTH))
+#: A sentence ends at a period before whitespace, but not the one after "Dec".
+MISS_RE = re.compile(r"If it misses\b.*?(?:%s\.(?=\s|$)|$)"
+                     % "".join("(?<!%s)" % m[:3] for m in MONTHS))
 #: The only sentences whose dates are fallbacks. Any other wording with a date
 #: in it ("do not post it on ...") is unreadable.
-_DAY = r"(?:%s),\s+(?:%s)\s+\d{1,2}(?:,\s+\d{4})?" % ("|".join(WEEKDAYS), _MONTH)
+_DAY = r"(?:%s),?\s+(?:%s)\s+\d{1,2}(?:,\s+\d{4})?" % (_WEEKDAY, _MONTH)
 FALLBACK_RE = re.compile(
     r"If it misses[^,;:]*, (?:post it (?:as the second video on )?%(d)s(?: or %(d)s)?"
     r"(?: at the latest)?|%(d)s at the latest)\.?" % {"d": _DAY})
@@ -49,7 +58,9 @@ def _find_line(text):
 
 
 def _dates(sentence):
-    """The date matches in ``sentence``, or None when a date in it has no weekday."""
+    """The date matches in ``sentence``, or None when a date in it has no
+    weekday. Text in parentheses is ignored (R20b)."""
+    sentence = PAREN_RE.sub(" ", sentence)
     found = list(DATE_RE.finditer(sentence))
     return found if len(found) == len(MONTH_DAY_RE.findall(sentence)) else None
 
@@ -60,10 +71,10 @@ def _resolve(match, years):
     weekday, month, number, year = match.groups()
     for y in ([int(year)] if year else years):
         try:
-            day = date(y, MONTHS.index(month) + 1, int(number))
+            day = date(y, [m[:3] for m in MONTHS].index(month[:3]) + 1, int(number))
         except ValueError:
             continue
-        if WEEKDAYS[day.weekday()] == weekday:
+        if WEEKDAYS[day.weekday()][:3] == weekday[:3]:
             return day
     return None
 

@@ -2071,6 +2071,33 @@ R12/R15/R16 behavior above is unchanged (those tests set it).
 `tests/test_youtube_one_a_day.py`; reverting `youtube_series.py` turns 10 of its
 tests red.*
 
+*Lead series (R20, D-054, DEC-111).* The overlay key `lead_series` (list of
+non-empty strings, default empty; anything else is a config error naming the
+key) lists id fragments, matched case-blind. `apply_priorities` runs
+`_apply_lead_series` after the `Date:` lines and before priorities and posting
+lines. Each queued item whose id contains a fragment and has no
+`lead_applied_at` is placed once, in id order, by `_move_locked` in bump mode
+(so the cascade, holds and quota rules of R14/R15/R19 apply): onto the day after
+the latest dated item with the same fragment (any status but retired or failed,
+itself excluded), else, or when that day is past, held or inside the 2-hour
+lock, the earliest day that is none of those. A refusal or quota stop is held as
+`lead_held` (Needs attention) and the next run tries again. An item with a
+`Date:`, `Priority:` or posting line follows that line (`NOTE:` line,
+`lead_applied_at` set). Until placed, `assign_dates` and `schedule` leave the
+item alone (`lead_pending`), so it stays undated and is not uploaded. A dry run
+plans several episodes on successive days. Output: `LEAD SERIES <fragment>
+<date>: <id>`. Pocket ids (`curfew-pNN`) do not contain the fragment.
+*Posting line, R20b.* `Post <date>` (the word `Post` straight before a weekday
+or month) is a `Posts` line; weekdays and months may be 3-letter (`Thu`,
+`Dec`, `Dec.`), the comma after the weekday is optional, and text inside `(...)`
+in the bold span is ignored when dates are counted. A sentence in "If it
+misses" does not end at the period of `Dec.`. `Posted`, `Postpone` and `Posting`
+are not posting lines.
+*Verification anchor (10.13, R20 and R20b): 2026-12-24, branch
+`r20-lead-series`; `tests/test_youtube_lead_series.py`, and the R20b tests at
+the end of `tests/test_youtube_posting.py`; disabling `_apply_lead_series`
+turns 7 of the lead tests red.*
+
 *Verification anchor (10.13, R18 and R18b): 2026-12-21, branch
 `r18-quota-group`; `tests/test_youtube_quota_group.py` (Google mocked, four real
 processes charging one group ledger).*

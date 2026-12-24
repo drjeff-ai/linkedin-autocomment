@@ -389,6 +389,10 @@ for the counts.** Files on disk are derived output, never state.
   overlay sets `extra_videos: true` (default false: one video a day, DEC-109;
   `--extra`, `Priority: extra` and trend videos bump instead); a bump takes the day's normal slot
   and moves that video and every later one a day later.
+- Lead series (R20, docs/ARCHITECTURE.md §10.13). A YouTube overlay key
+  `lead_series: ["curfew-day"]` places a newly taken-in episode whose id
+  contains the fragment on the day after the series' latest dated episode, once,
+  in the daily run. A posting line `**Post Thu Dec 24, 2026.**` is read too.
 - Posting plans (R14, docs/ARCHITECTURE.md §10.13). `youtube-hold --profile P
   --date YYYY-MM-DD --label TEXT` keeps a day free for a video that is not
   here yet (`youtube-unhold --profile P --date D` frees it); nothing fills a

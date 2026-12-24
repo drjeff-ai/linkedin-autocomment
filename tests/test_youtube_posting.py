@@ -423,3 +423,70 @@ def test_the_c057_and_c058_headers(env, moved, name, line, day):
     api, _s = run(env)
     assert [b["status"]["publishAt"] for _m, b in api.uploads] == [at(12, day, 17)]
     assert dates()["TH-001-v1"] == noon(12, 13)
+
+
+# ── R20b (D-054, DEC-111): "Post <date>", abbreviations, parentheses ────────
+
+C060 = ("**Post Thu Dec 24, 2026 (as early as possible; the higher limits end "
+        "Jan 3).**")
+
+
+def test_the_c060_line_verbatim():
+    got = parse(C060, today=date(2026, 12, 24))
+    assert got == {"mode": "normal", "dates": ["2026-12-24"], "deadline": False,
+                   "source": C060.strip("*")}
+
+
+@pytest.mark.parametrize("line", [
+    "**Post Thursday, December 24, 2026.**",
+    "**Post Thu, Dec. 24, 2026.**",
+    "**Post Thu Dec 24, 2026.**",
+    "**Post Thursday December 24.**",
+    "**Post Thu Dec. 24 (not Fri Dec 25).**",
+])
+def test_post_dates_in_every_written_form(line):
+    got = parse(line, today=date(2026, 12, 24))
+    assert got["dates"] == ["2026-12-24"] and got["mode"] == "normal"
+    assert got["deadline"] is False
+
+
+def test_abbreviated_fallbacks():
+    got = parse("**Post Thu Dec 24, 2026.** If it misses, post it Fri, Dec. 25.",
+                today=date(2026, 12, 24))
+    assert got["dates"] == ["2026-12-24", "2026-12-25"]
+    assert parse("**Posts Thursday, December 24, 2026.** If it misses, post it "
+                 "Sat Dec 26 at the latest.", today=date(2026, 12, 24))["dates"][-1] \
+        == "2026-12-26"
+
+
+def test_a_wrong_weekday_or_an_undated_post_is_unreadable():
+    assert set(parse("**Post Fri Dec 24, 2026.**", today=date(2026, 12, 24))) == {"unreadable"}
+    assert set(parse("**Post Dec 24, 2026.**", today=date(2026, 12, 24))) == {"unreadable"}
+    assert set(parse("**Post Thu Dec 24 or Fri Dec 25.**",
+                     today=date(2026, 12, 24))) == {"unreadable"}
+
+
+@pytest.mark.parametrize("line", [
+    "**Posted Dec 24**", "**Postpone Thu Dec 24**", "**Post it soon**",
+    "**Post-production notes**", "**Posting Thu Dec 24**",
+])
+def test_other_words_are_not_a_posting_line(line):
+    assert parse(line, today=date(2026, 12, 24)) is None
+
+
+def test_post_by_stays_a_deadline():
+    got = parse("**Post by Thu Dec 24, 2026.**", today=date(2026, 12, 24))
+    assert got["deadline"] is True and got["dates"] == ["2026-12-24"]
+
+
+def test_the_c060_trend_bumps_when_extra_videos_is_off(env, moved):
+    env["cfg"]["scheduled_posting"]["platforms"]["youtube"]["extra_videos"] = False
+    seed(queue(3))
+    folder(env, "TH-098-trend-c060", C060)
+    yt.intake(PROFILE, now=NOW, out=env["out"])
+    line = state()["items"]["TH-098-trend-c060"]["posting_line"]
+    assert line["dates"] == ["2026-12-24"] and line["trend"] is True
+    api, summary = run(env)
+    assert summary["posting_applied"] == ["TH-098-trend-c060"]
+    assert dates()["TH-098-trend-c060"] == noon(12, 24)
+    assert [b["status"]["publishAt"] for _m, b in api.uploads] == [noon(12, 24)]
