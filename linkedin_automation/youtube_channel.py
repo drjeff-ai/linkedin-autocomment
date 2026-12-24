@@ -130,6 +130,9 @@ CONFIG_KEYS = {"vp_brand", "vp_root", "channel_id", "content_root",
                "extra_time",
                # R19 (DEC-109): true lets a second video go out on a day.
                "extra_videos",
+               # R20 (DEC-111): id fragments of serials whose new episodes go
+               # straight after the latest dated one.
+               "lead_series",
                # R18 (DEC-107): profiles on one Google Cloud project share a ledger.
                "quota_group"}
 REQUIRED_KEYS = ("vp_brand", "vp_root", "channel_id", "content_root",
@@ -184,6 +187,8 @@ class YouTubeConfig:
     quota_group: object = None
     #: One video a day unless true (R19, DEC-109): nothing is placed at extra_time.
     extra_videos: bool = False
+    #: Id fragments of serials placed after their latest episode (R20, DEC-111).
+    lead_series: tuple = ()
     #: Item prefixes of the other profiles on this ``content_root`` (R18b).
     sibling_prefixes: tuple = ()
 
@@ -245,6 +250,11 @@ def youtube_config(profile, profile_cfg=None) -> YouTubeConfig:
     if not isinstance(extra_videos, bool):
         raise YouTubeRefused("%s.extra_videos must be true or false, got %r"
                              % (where, extra_videos))
+    lead = raw.get("lead_series", [])
+    if not isinstance(lead, list) or not all(isinstance(f, str) and f.strip()
+                                             for f in lead):
+        raise YouTubeRefused("%s.lead_series must be a list of non-empty strings, "
+                             "got %r" % (where, lead))
     group = _quota_group(raw, where)
     siblings = _sibling_prefixes(profile, raw["content_root"], item_prefix)
     return YouTubeConfig(
@@ -273,6 +283,7 @@ def youtube_config(profile, profile_cfg=None) -> YouTubeConfig:
         series_groups=_series_groups(raw.get("series_groups", {}), where),
         extra_hour=int(em.group(1)), extra_minute=int(em.group(2)),
         quota_group=group, extra_videos=extra_videos, sibling_prefixes=siblings,
+        lead_series=tuple(f.strip() for f in lead),
     )
 
 
@@ -1109,6 +1120,20 @@ def posting_pending(rec):
             and not rec.get("posting_applied_at"))
 
 
+def lead_fragment(item_id, cfg):
+    """The ``lead_series`` fragment (R20) that ``item_id`` contains, case
+    ignored, or None. The first fragment in the profile's order wins."""
+    low = item_id.lower()
+    return next((f for f in cfg.lead_series if f.lower() in low), None)
+
+
+def lead_pending(rec, cfg):
+    """A queued item of a lead series (R20) the daily run has not yet placed.
+    The normal schedule leaves it alone until then."""
+    return (rec.get("status") == QUEUED and not rec.get("lead_applied_at")
+            and lead_fragment(rec["id"], cfg) is not None)
+
+
 def assign_dates(state, cfg, now):
     """Date every queued item that has no ``publish_at``, in C-number order:
     each gets the next day with a free slot whose time is at least 15 minutes
@@ -1122,7 +1147,7 @@ def assign_dates(state, cfg, now):
     todo = sorted((i for i, r in state["items"].items()
                    if r.get("status") == QUEUED and not r.get("publish_at")
                    and not priority_pending(r) and not date_pending(r)
-                   and not posting_pending(r)),
+                   and not posting_pending(r) and not lead_pending(r, cfg)),
                   key=_prefix_key(cfg.item_prefix))
     assigned = []
     day = now.astimezone(cfg.tz).date()
@@ -2105,7 +2130,7 @@ def schedule(profile, max_uploads=None, dry_run=False, now=None, api=None, out=p
         dated = sorted((i for i, r in state["items"].items()
                         if r.get("status") == QUEUED and r.get("publish_at")
                         and not priority_pending(r) and not date_pending(r)
-                        and not posting_pending(r)),
+                        and not posting_pending(r) and not lead_pending(r, cfg)),
                        key=lambda i: (state["items"][i]["publish_at"],
                                       _order_key(i, prefix=cfg.item_prefix)))
         summary.update(dated=assigned, uploaded=[], skipped=[], stopped=None, remaining=[],
@@ -2543,6 +2568,8 @@ def attention_lines(state, cfg, now):
                          % (item_id, rec["date"], rec["date_held"]))
         if posting_pending(rec) and rec.get("posting_held"):
             lines.append("HELD: %s  %s" % (item_id, rec["posting_held"]))
+        if lead_pending(rec, cfg) and rec.get("lead_held"):
+            lines.append("HELD: %s  %s" % (item_id, rec["lead_held"]))
     return lines
 
 
