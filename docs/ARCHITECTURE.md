@@ -2116,9 +2116,11 @@ Instagram rows appear with no calendar change. Five fields were added to
 compares the rest with the 230f1fc capture):
 
 - `video_column` (`video_path`): a row with a local mp4 there is a Reel.
-  `schedule_pass` hosts it with `image_host.upload_video` and createPost
-  carries one `{"video": {"url"}}` asset (`build_post_input(video_url=)`).
-  A row never carries an image and a video.
+  `schedule_pass` hosts it with `image_host.upload_video`, makes a Buffer
+  asset from that URL and createPost carries one `{"video": {"id"}}` asset
+  (`build_post_input(video_asset_id=)`; see "Video by asset id" below; the
+  I1 `video_url` attach is gone, DEC-113). A row never carries an image and a
+  video.
 - `video_max_bytes`: 300,000,000, from Buffer's help centre ("File size:
   Below 300MB" for Reels).
 - `media_required`: a row with neither image nor video is refused.
@@ -2171,7 +2173,37 @@ caption over the limits is skipped with the reason. A dry run writes nothing.
 Otherwise it writes `data/<p>/instagram/proposed_reels.csv` atomically, with
 `date` and `time_window` blank and a `source_item` column, and queues nothing.
 
-*Verification anchor (10.14): 2026-11-26, branch `i1-instagram-buffer`;
+**Video by asset id** (S1a, D-056, DEC-113). Buffer's `VideoAssetInput` takes an
+asset `id`; its `url` field is deprecated ("Removed on April 14, 2027"), so no
+video goes by URL. For a video row `schedule_pass`:
+1. hosts the mp4 on R2 and verifies the public copy (`image_host.upload_video`);
+2. reads the channel's `organizationId` once per pass (`get_channel`, cached, or
+   the injected `fetch_channel`);
+3. calls `buffer_client.upload_video_from_url(public_url, organization_id)`:
+   `POST https://uploads.buffer.com/uploads/url` with `{"url", "metadata":
+   {"filename", "organizationId"}}`, the Bearer key, `Prefer: wait=30` and a
+   60 s timeout, logged to `api_usage.jsonl` as `upload-url`. A 200/201 with
+   `status: ready` returns the asset `id`. A 202, or a reply still
+   `processing`, is polled through the GraphQL `assets` query (`AssetsInput
+   {organizationId, ids}`, each poll logged as `assets`) every 10 s for at most
+   15 minutes; `failed` or the timeout raises a `BufferError` naming the
+   asset. A 403 raises "the Buffer key lacks assets:write ..."; 401, 429
+   (`BufferRateLimited`) and any other status raise with Buffer's `error`
+   message or the start of a plain-text body;
+4. attaches `{"video": {"id"}}` and records `video_asset_id` on the row's state
+   (also on a FAILED row, when the upload got that far).
+An upload failure is stage `prepare`: no post exists. Sources:
+developers.buffer.com/guides/hosting-media.html and
+/examples/create-video-post.html, read 2026-12-27. Images on every channel
+still go by `url` until B9.
+
+*Verification anchor (10.14): 2026-12-27, branch `s1-tiktok-mirror`;
+`tests/test_buffer_video_asset.py` covers the ready reply, processing then
+ready, processing past 15 minutes, a failed asset, error bodies (JSON and
+plain text), 403 scope, 401, 429, a reply with no id, the createPost input
+carrying `video.id` and no `url`, images unchanged, and the Reel schedule pass
+from row to wire with the real upload function. Earlier anchor: 2026-11-26,
+branch `i1-instagram-buffer`;
 `tests/test_instagram_buffer.py` covers each refusal both ways (caption
 2200/2201, hashtags 30/31, media, both media, link, missing, horizontal and
 oversize video, cadence, drain, the video-publisher queue, unreachable root,
@@ -2179,6 +2211,80 @@ unreadable manifest), the createPost input at the transport for a Reel and an
 image, video hosting and its verify step, both caption layouts, the dry run
 writing nothing, and the calendar. Reverting `csv_pipeline.py` alone turns
 17 of them red.*
+
+### 10.14a TikTok through Buffer (S1, D-056, DEC-112)
+
+TikTok is a Buffer channel, `channels.TIKTOK` (`platforms.TIKTOK = "tiktok"`,
+not in `platforms.ALL`, like Instagram), declared after Instagram. It shares
+I1's fields and S1a's video-by-id path:
+
+- video only: the new `Channel.images_refused` (last, default False, so every
+  earlier declaration is unchanged; the golden test pops it at its default)
+  refuses a row with an image; `media_required` refuses a row with no video;
+- `video_column` `video_path`, vertical by `image_host.read_video`;
+  `video_max_bytes` 1,000,000,000 (Buffer's media guide: video up to 1 GB);
+- `link_placement` `REFUSED`;
+- `text_limit` 2,200 in the new unit `channels.UTF16` (Buffer counts TikTok
+  captions in UTF-16 code units, so an astral emoji is two);
+  `text_limit_problem` counts `len(body.encode("utf-16-le")) // 2` for it;
+- `max_hashtags` None: neither Buffer nor TikTok publishes a cap;
+- `metadata_builder` None: no `metadata` key is sent (DEC-114).
+
+**Buffer's TikTok input** (D-055's introspection, 2026-12-27):
+`PostInputMetaData.tiktok: TikTokPostMetadataInput` with `isAiGenerated`,
+`isBrandedContent`, `isBrandOrganic` (Booleans) and `title` (String, "for photo
+posts"), none required. `VideoAssetInput` is `{id: AssetId, metadata:
+VideoMetadataInput}`. Limits from developers.buffer.com/guides/character-limits.html:
+2,200 characters with a video, one video, at least one media item.
+
+**Preflight** (`tiktok_channel.preflight_refusal`): the overlay
+`scheduled_posting.platforms.tiktok` needs a `cadence` in topup's format and
+`drain: false` (`instagram_channel.overlay_refusal(cfg, platform="tiktok")`,
+the same rule Instagram uses). video-publisher has no TikTok path (no TikTok
+code in `src/` or `tools/`, no queued `platform: tiktok` manifest, 2026-12-27),
+so the one-publisher check is a no-op that says so. The overlay also carries
+`buffer_channel_id`, `identity_slug` and `buffer_api_key_env`, resolved by
+`profile_manager.resolve_scheduled`. TikTok rows appear in the calendar and as
+a dashboard pill because both iterate `channels.REGISTRY`.
+
+**social-mirror** (S1b, `linkedin_automation/social_mirror.py`, DEC-112(4)).
+`social-mirror --profile P [--platform instagram|tiktok] [--dry-run]`. Each
+platform overlay (`instagram`, `tiktok`) may carry `mirror: {from:
+"YYYY-MM-DD", time_window: "HH:MM-HH:MM"}`; with none the platform is not
+mirrored, and a bad value refuses naming the key. Per mirrored platform, under
+its publisher lock and after `resolve_scheduled` succeeds and the drain is off:
+- candidates are YouTube items whose `display_state` is `live`, published on or
+  after `from` (local date), with a vertical mp4 in the item's current folder
+  whose path is in no row of that platform's state; oldest publish time first;
+- if the platform has any row dated today or later, nothing is queued (one a
+  day per platform, sent or not, DEC-114). Otherwise the first candidate whose
+  video passes `read_video` and whose caption passes
+  `instagram_channel.caption_for` (I1's `from_youtube` rule, shared) is queued
+  with `queue_rows` for today, or tomorrow once today's window has begun;
+  each candidate before it is printed as `SKIP` with its reason;
+- PENDING or HELD rows dated today or later then go through `schedule_pass`
+  (preflight, production gate, identity check, S1a upload, createPost).
+Output: `  MIRROR <platform> <date>: <item id>` and one
+`social-mirror P: <platform> queued N, sent N, skipped N` line per platform.
+A dry run writes nothing and calls nothing. `buffer_client.window_spec` accepts
+a literal `HH:MM-HH:MM` window beside the named ones, so mirror rows validate,
+draw their minute and sort like any other (`due_at`, `window_rank`, the
+calendar).
+
+`youtube-schedule` (not a dry run) calls `_mirror_after_schedule` after
+filling links: when any platform overlay has a `mirror` key it runs
+`social_mirror.run`; a crash or non-zero exit is printed and logged and
+youtube-schedule's exit code is unchanged. No task changed.
+
+*Verification anchor (10.14a): 2026-12-27, branch `s1-tiktok-mirror`;
+`tests/test_tiktok_buffer.py` (declaration, image/no-video/link/horizontal/
+oversize refusals both ways, 2,200/2,201 UTF-16 units, the createPost input at
+the transport with `video.id` and no metadata, preflight both ways, calendar)
+and `tests/test_social_mirror.py` (public only, `from` as a local date, one a
+day, already mirrored, caption skips, window rollover, dry run, no mirror, bad
+config, unwired platform, preflight, youtube-schedule running it and surviving
+its failure). Mutating the one-a-day, public-only, `from` or rollover rule
+turns 1-2 tests red each.*
 
 ### 10.15 Topical posts on Buffer channels: extra or bump (R13, DEC-095)
 
