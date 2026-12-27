@@ -192,25 +192,28 @@ def _image_asset(image_url, alt_text=None):
 
 
 def build_post_input(channel_id, text, image_url, due_at_iso, metadata=None,
-                     alt_text=None, video_url=None):
+                     alt_text=None, video_asset_id=None):
     """The createPost input, in the shape the live schema actually accepts.
 
     ``metadata`` is the channel's Buffer metadata (Pinterest's board, title and
     link), added only when given, so a channel that declares none sends exactly
     the keys it always has.
 
-    ``video_url`` (I1, Instagram Reels) is one ``{"video": {"url"}}`` asset,
-    Buffer's ``VideoAssetInput``. It is never combined with an image, and no
-    ``thumbnailUrl`` is sent ("the API rejects video assets that set this
-    field"). Without it the assets are exactly what they were.
+    ``video_asset_id`` (S1a, DEC-113: Instagram Reels and TikTok) is one
+    ``{"video": {"id"}}`` asset, Buffer's ``VideoAssetInput``: the id
+    :func:`upload_video_from_url` returns. ``VideoAssetInput.url`` is
+    deprecated ("Removed on April 14, 2027"), so no video is attached by URL.
+    Attach shape from developers.buffer.com/examples/create-video-post.html
+    (``video: { id: "some_asset_id" }``). A video is never combined with an
+    image. Without it the assets are exactly what they were.
     """
-    if video_url and image_url:
+    if video_asset_id and image_url:
         raise BufferError("a post carries an image or a video, not both")
     payload = {
         "channelId": channel_id,
         "text": text,
         # Required and non-null even when there is no image.
-        "assets": ([{"video": {"url": video_url}}] if video_url
+        "assets": ([{"video": {"id": video_asset_id}}] if video_asset_id
                    else [_image_asset(image_url, alt_text)] if image_url else []),
         "mode": "customScheduled",
         "schedulingType": "automatic",
@@ -561,15 +564,15 @@ def scheduled_slots(channel_id, key=None, session=None, max_age=None):
 
 
 def create_post(channel_id, text, image_url, due_at_iso, key=None, session=None,
-                metadata=None, alt_text=None, video_url=None):
+                metadata=None, alt_text=None, video_asset_id=None):
     """Schedule one post. Returns the created post dict, or raises."""
     payload = build_post_input(channel_id, text, image_url, due_at_iso,
                                metadata=metadata, alt_text=alt_text,
-                               video_url=video_url)
+                               video_asset_id=video_asset_id)
     logger.info("Buffer createPost: dueAt=%s image=%s chars=%d",
                 due_at_iso, bool(image_url), len(text))
-    if video_url:
-        logger.info("  with one video asset")
+    if video_asset_id:
+        logger.info("  with video asset %s", video_asset_id)
     body = gql(M_CREATE_POST, {"input": payload}, key=key,
                label="createPost", session=session)
 
@@ -589,6 +592,173 @@ def create_post(channel_id, text, image_url, due_at_iso, key=None, session=None,
     # here rather than silently publishing a picture-less post later.
     raise BufferRejected(
         "Buffer refused the post (%s): %s. NOTHING was created." % (kind, message))
+
+
+# ─── S1a: video by uploaded asset id (DEC-113) ───────────────────────────────
+#
+# Buffer attaches media by asset id; ``VideoAssetInput.url`` is deprecated and
+# removed on 2027-04-14. The asset is made from the R2 copy's public URL by the
+# REST call in developers.buffer.com/guides/hosting-media.html ("Upload from a
+# URL"): ``POST https://uploads.buffer.com/uploads/url`` with
+# ``{"url", "metadata": {"filename", "organizationId"}}``. Its replies, from the
+# same guide: 200 or 201 with the asset (``id``, ``status: ready``); 202
+# ``{"id", "status": "processing"}`` while Buffer is still fetching, to be
+# polled through the GraphQL ``assets`` query; 403 when the key lacks
+# ``assets:write`` (body ``"error": "insufficient_scope"``); 422 and others
+# with ``{"error": "..."}`` or plain text. The ``assets`` query and its
+# ``AssetsInput {organizationId, ids}`` are from the same guide ("Wait for an
+# asset to be ready") and the live schema (D-055's introspection).
+
+UPLOAD_URL_ENDPOINT = "https://uploads.buffer.com/uploads/url"
+#: How long Buffer may hold the upload request before answering 202. The
+#: guide's example value; under the request timeout, so a slow fetch answers
+#: 202 rather than timing out here.
+UPLOAD_PREFER_WAIT_SECONDS = 30
+#: The dispatch's bound (D-056 S1a): poll every 10 s for at most 15 minutes.
+ASSET_POLL_INTERVAL_SECONDS = 10
+ASSET_POLL_TIMEOUT_SECONDS = 15 * 60
+
+Q_ASSETS = """
+query Assets($org: OrganizationId!, $ids: [AssetId!]!) {
+  assets(input: { organizationId: $org, ids: $ids }) {
+    edges { node { id status type } }
+  }
+}
+"""
+
+
+def _error_text(resp):
+    """Buffer's message from an upload reply: ``error`` (or ``message``) of a
+    JSON body, else the start of the plain-text body. The guide warns some
+    upload errors are plain text."""
+    try:
+        body = resp.json()
+    except ValueError:
+        body = None
+    if isinstance(body, dict):
+        msg = body.get("error") or body.get("message")
+        if msg:
+            return str(msg)
+    text = (getattr(resp, "text", "") or "").strip()
+    return text[:300] or "no message"
+
+
+def read_assets(organization_id, asset_ids, key=None, session=None,
+                label="assets"):
+    """``{asset_id: node}`` for the asset ids Buffer found (``id``, ``status``,
+    ``type``). Ids Buffer does not find are left out, as the guide says."""
+    body = gql(Q_ASSETS, {"org": organization_id, "ids": list(asset_ids)},
+               key=key, label=label, session=session)
+    edges = (((body.get("data") or {}).get("assets") or {}).get("edges")) or []
+    out = {}
+    for edge in edges:
+        node = (edge or {}).get("node") or {}
+        if node.get("id"):
+            out[node["id"]] = node
+    return out
+
+
+def wait_for_asset(asset_id, organization_id, key=None, session=None,
+                   sleep_fn=None, now_fn=None,
+                   interval=ASSET_POLL_INTERVAL_SECONDS,
+                   timeout=ASSET_POLL_TIMEOUT_SECONDS):
+    """Poll the ``assets`` query until ``asset_id`` is ``ready``; return it.
+
+    ``failed`` raises at once. Not ready when ``timeout`` runs out raises a
+    :class:`BufferError` naming the asset, so the row fails while nothing has
+    been posted. An id the query does not return yet is treated as still
+    processing until the timeout.
+    """
+    import time as _time
+
+    sleep_fn = sleep_fn or _time.sleep
+    now_fn = now_fn or _time.monotonic
+    deadline = now_fn() + timeout
+    status = None
+    while True:
+        sleep_fn(interval)
+        node = read_assets(organization_id, [asset_id], key=key,
+                           session=session).get(asset_id) or {}
+        status = node.get("status")
+        if status == "ready":
+            return asset_id
+        if status == "failed":
+            raise BufferError(
+                "Buffer could not process video asset %s (status failed). "
+                "Nothing was posted; the row can be retried." % asset_id)
+        if now_fn() >= deadline:
+            raise BufferError(
+                "Buffer video asset %s was still %s after %d minutes. Nothing "
+                "was posted; the row can be retried."
+                % (asset_id, status or "not found", timeout // 60))
+
+
+def upload_video_from_url(public_url, organization_id, key=None, session=None,
+                          sleep_fn=None, now_fn=None):
+    """Make a Buffer video asset from ``public_url``; return its asset id.
+
+    The REST call ``POST https://uploads.buffer.com/uploads/url`` (see the
+    section comment above), with :func:`gql`'s auth header and timeout, logged
+    to the usage ledger as ``upload-url``. A 202 (still processing) is polled
+    with :func:`wait_for_asset`. Raises :class:`BufferError` with Buffer's
+    message on any refusal; nothing is posted by this call.
+    """
+    from urllib.parse import urlparse
+
+    if not organization_id:
+        raise BufferError("no Buffer organizationId to upload the video into")
+    key = key or api_key()
+    filename = os.path.basename(urlparse(public_url).path) or "video.mp4"
+    _log_usage("upload-url", {"api": "buffer-uploads",
+                              "quota_unit": "1 of 30 uploads per minute"})
+    post = (session or requests).post
+    try:
+        resp = post(UPLOAD_URL_ENDPOINT,
+                    headers={"Authorization": "Bearer %s" % key,
+                             "Content-Type": "application/json",
+                             "Prefer": "wait=%d" % UPLOAD_PREFER_WAIT_SECONDS},
+                    json={"url": public_url,
+                          "metadata": {"filename": filename,
+                                       "organizationId": organization_id}},
+                    timeout=60)
+    except requests.RequestException as exc:
+        raise BufferError("Buffer upload request failed (upload-url): %s"
+                          % exc) from exc
+
+    code = resp.status_code
+    if code == 401:
+        raise BufferError("Buffer rejected the API key (401) on upload")
+    if code == 403:
+        raise BufferError(
+            "the Buffer key lacks assets:write (or may not upload to this "
+            "organization): Buffer answered 403 to the video upload: %s"
+            % _error_text(resp))
+    if code == 429:
+        raise BufferRateLimited(
+            "Buffer is rate-limiting uploads (429; 30 a minute, 300 an hour). "
+            "Back off rather than retrying.")
+    if code not in (200, 201, 202):
+        raise BufferError("Buffer refused the video upload of %s (HTTP %s): %s"
+                          % (public_url, code, _error_text(resp)))
+    try:
+        body = resp.json()
+    except ValueError as exc:
+        raise BufferError("Buffer's upload reply was not JSON (HTTP %s)"
+                          % code) from exc
+    asset_id = str((body or {}).get("id") or "").strip()
+    if not asset_id:
+        raise BufferError("Buffer's upload reply (HTTP %s) carried no asset id"
+                          % code)
+    status = body.get("status")
+    if code != 202 and status == "ready":
+        logger.info("  Buffer video asset %s ready", asset_id)
+        return asset_id
+    if status == "failed":
+        raise BufferError("Buffer could not process video asset %s (status "
+                          "failed)" % asset_id)
+    logger.info("  Buffer video asset %s processing; polling", asset_id)
+    return wait_for_asset(asset_id, organization_id, key=key, session=session,
+                          sleep_fn=sleep_fn, now_fn=now_fn)
 
 
 def schedule_row(channel_id, post_text, tags, image_path, date_str, window,

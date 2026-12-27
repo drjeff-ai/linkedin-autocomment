@@ -32,6 +32,8 @@ NOW = datetime(2026, 9, 1, tzinfo=timezone.utc)
 IMAGE = os.path.join(HERE, "fixtures", "platform_golden", "pixel.png")
 HOSTED_IMAGE = "https://img.test.invalid/pixel.png"
 HOSTED_VIDEO = "https://img.test.invalid/posts/abc.mp4"
+ASSET_ID = "68a1f2c3d4e5f60718293a4b"
+ORG = "org-ig"
 HANDLE = "ig_dev_account"
 GOOD_OVERLAY = {"buffer_channel_id": "chan", "identity_slug": HANDLE,
                 "buffer_api_key_env": "BUFFER_API_KEY_IG", "drain": False,
@@ -100,8 +102,20 @@ class Recorder(object):
         return self.url
 
 
+class AssetRecorder(object):
+    """Stands in for ``buffer_client.upload_video_from_url``."""
+
+    def __init__(self, asset_id):
+        self.asset_id, self.calls = asset_id, []
+
+    def __call__(self, url, organization_id, key=None, session=None):
+        self.calls.append((url, organization_id, key))
+        return self.asset_id
+
+
 def _fetch_channel(channel_id, key=None, session=None):
-    return {"id": channel_id, "name": HANDLE, "service": "instagram"}
+    return {"id": channel_id, "name": HANDLE, "service": "instagram",
+            "organizationId": ORG}
 
 
 @pytest.fixture
@@ -128,12 +142,14 @@ def _state(tmp_path):
 def _schedule(rows, state, **kw):
     buffer = Buffer()
     images, videos = Recorder(HOSTED_IMAGE), Recorder(HOSTED_VIDEO)
+    assets = AssetRecorder(ASSET_ID)
     results = cp.schedule_pass(
         rows, "chan", state, key="ig-key", session=buffer, upload=images,
-        upload_video=videos, now=NOW, platform="instagram",
+        upload_video=videos, upload_asset=assets, now=NOW, platform="instagram",
         identity_slug=HANDLE, fetch_channel=_fetch_channel,
         profile_name="igprofile",
         generate=lambda *a, **k: pytest.fail("nothing generates captions"), **kw)
+    _schedule.assets = assets
     return results, buffer, images, videos
 
 
@@ -249,10 +265,16 @@ def test_a_reel_sends_one_video_asset_and_reel_metadata(tmp_path, vertical, prof
     results, buffer, images, videos = _schedule([make_row(video_path=vertical)], state)
     assert [r["status"] for r in results] == [cp.SCHEDULED]
     (sent,) = buffer.inputs
-    assert sent["assets"] == [{"video": {"url": HOSTED_VIDEO}}]
+    # S1a (DEC-113): attached by the Buffer asset id made from the R2 URL,
+    # never by URL.
+    assert sent["assets"] == [{"video": {"id": ASSET_ID}}]
+    assert "url" not in json.dumps(sent["assets"])
     assert sent["metadata"] == {"instagram": {"type": "reel", "shouldShareToFeed": True}}
     assert sent["text"] == "A caption.\n\n#one #two"
     assert videos.calls == [(vertical, 300 * 1000 * 1000)] and images.calls == []
+    assert _schedule.assets.calls == [(HOSTED_VIDEO, ORG, "ig-key")]
+    (entry,) = state.rows.values()
+    assert entry["video_asset_id"] == ASSET_ID
 
 
 def test_an_image_post_sends_one_image_asset_and_post_metadata(tmp_path, profile_cfg):
@@ -263,12 +285,13 @@ def test_an_image_post_sends_one_image_asset_and_post_metadata(tmp_path, profile
     assert sent["assets"] == [{"image": {"url": HOSTED_IMAGE}}]
     assert sent["metadata"] == {"instagram": {"type": "post", "shouldShareToFeed": True}}
     assert videos.calls == [] and len(images.calls) == 1
+    assert _schedule.assets.calls == []
 
 
 def test_build_post_input_refuses_an_image_and_a_video_together():
     with pytest.raises(bc.BufferError):
         bc.build_post_input("c", "t", HOSTED_IMAGE, "2036-01-01T00:00:00Z",
-                            video_url=HOSTED_VIDEO)
+                            video_asset_id=ASSET_ID)
 
 
 def test_build_post_input_without_a_video_is_unchanged():

@@ -1442,12 +1442,33 @@ def reconcile_published(state, channel_id, key=None, session=None, fetch=None,
 
 # ─── pass 1: create the posts ────────────────────────────────────────────────
 
+def _organization_id(channel_id, key=None, session=None, fetch_channel=None):
+    """The Buffer organization a channel belongs to, which a video asset is
+    uploaded into. ``get_channel`` is cached, so this is usually no request."""
+    channel = (fetch_channel or bc.get_channel)(channel_id, key=key,
+                                                session=session)
+    org = str((channel or {}).get("organizationId") or "").strip()
+    if not org:
+        raise bc.BufferError("channel %r has no organizationId, so its video "
+                             "cannot be uploaded to Buffer" % channel_id)
+    return org
+
+
 def schedule_pass(rows, channel_id, state, rng=None, key=None, session=None,
                   upload=None, generate=None, profile_name=None, now=None,
                   max_new=None, slot_limit=None, platform=None,
                   identity_slug=None, fetch_channel=None,
-                  allow_production=False, fetch_boards=None, upload_video=None):
+                  allow_production=False, fetch_boards=None, upload_video=None,
+                  upload_asset=None):
     """Validate and create every post that does not already have one.
+
+    A video row (S1a, DEC-113) is hosted on R2 and verified public
+    (``upload_video``, default :func:`image_host.upload_video`), then made a
+    Buffer asset from that URL (``upload_asset``, default
+    :func:`buffer_client.upload_video_from_url`) in the channel's organization
+    (read once per pass through ``fetch_channel``, default
+    :func:`buffer_client.get_channel`, which is cached), and attached by id.
+    The asset id is recorded on the row's state.
 
     On a ``board_lookup`` channel the boards are read once per pass, after the
     identity gate and before any upload (``fetch_boards``, default
@@ -1530,6 +1551,7 @@ def schedule_pass(rows, channel_id, state, rng=None, key=None, session=None,
 
     created = 0
     held = 0
+    organization_id = None
     for row in rows:
         rkey = effective_row_key(row, state, platform)
         entry = state.get(rkey)
@@ -1586,6 +1608,7 @@ def schedule_pass(rows, channel_id, state, rng=None, key=None, session=None,
             continue
 
         in_flight = False
+        video_asset_id = None
         try:
             text = (row.get("post_text") or "").strip()
             if not text:
@@ -1620,8 +1643,15 @@ def schedule_pass(rows, channel_id, state, rng=None, key=None, session=None,
             video = (str(row.get(channel.video_column) or "").strip()
                      if channel.video_column else "")
             if video:
-                extras["video_url"] = (upload_video or image_host.upload_video)(
+                video_url = (upload_video or image_host.upload_video)(
                     video, channel.video_max_bytes)
+                if organization_id is None:
+                    organization_id = _organization_id(
+                        channel_id, key=key, session=session,
+                        fetch_channel=fetch_channel)
+                video_asset_id = (upload_asset or bc.upload_video_from_url)(
+                    video_url, organization_id, key=key, session=session)
+                extras["video_asset_id"] = video_asset_id
 
             when = bc.due_at(row.get("date"), row.get("time_window"),
                              rng=rng, tz=tz, now=now)
@@ -1660,18 +1690,21 @@ def schedule_pass(rows, channel_id, state, rng=None, key=None, session=None,
                 errors.append(UNKNOWN_POST_WARNING)
             else:
                 stage = STAGE_PREPARE
+            asset = {"video_asset_id": video_asset_id} if video_asset_id else {}
             state.update(rkey, status=FAILED, stage=stage, errors=errors,
-                         text=row_preview(row))
+                         text=row_preview(row), **asset)
             result.update(status=FAILED, stage=stage, errors=errors)
             results.append(result)
             logger.error("row %s failed at %s: %s", rkey, stage, exc)
             continue
 
         created += 1
+        asset = {"video_asset_id": video_asset_id} if video_asset_id else {}
         state.update(rkey, status=SCHEDULED, hold_reason=None,
                      post_id=post.get("id"),
                      due_at=post.get("dueAt") or when, image_url=image_url,
-                     text=body, first_comment_link=row_link(row), errors=[])
+                     text=body, first_comment_link=row_link(row), errors=[],
+                     **asset)
         result.update(status=SCHEDULED, post_id=post.get("id"),
                       due_at=post.get("dueAt") or when, image_url=image_url)
         results.append(result)
