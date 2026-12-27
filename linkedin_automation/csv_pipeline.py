@@ -929,7 +929,7 @@ def window_rank(window):
     same as ``bc.due_at``: stripped and lower-cased.
     """
     key = str(window or "").strip().lower()
-    spec = bc.TIME_WINDOWS.get(key)
+    spec = bc.window_spec(key)
     if spec is not None:
         return (0, spec[0] * 60 + spec[1], key)
     return (1, 0, key)

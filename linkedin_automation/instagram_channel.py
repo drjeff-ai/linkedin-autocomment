@@ -251,13 +251,38 @@ def queued_videos(profile):
             for rec in state.rows.values()} - {""}
 
 
-def propose(profile, cfg):
-    """``(rows, skips)``: one row per item folder with a vertical mp4, a
-    caption and no Instagram row yet, in item order. Writes nothing."""
+def caption_builder(cfg):
+    """The caption rule for the YouTube config's ``metadata_format``, or
+    raises :class:`InstagramRefused`."""
     builder = CAPTION_BUILDERS.get(cfg.metadata_format)
     if builder is None:
         raise InstagramRefused("no caption rule for metadata_format %r"
                                % cfg.metadata_format)
+    return builder
+
+
+def caption_for(folder, builder, platform):
+    """``(post_text, tags, None)`` or ``(None, None, reason)``: the caption
+    from the item folder's ``youtube.md`` by ``builder``, refused (never
+    trimmed) when the composed body is over ``platform``'s limits. Shared by
+    ``instagram-from-youtube`` and ``social-mirror`` (S1b)."""
+    md = os.path.join(folder, "youtube.md")
+    if not os.path.isfile(md):
+        return None, None, "no youtube.md"
+    with open(md, encoding="utf-8-sig", errors="replace") as f:
+        post_text, tags, reason = builder(f.read())
+    if reason:
+        return None, None, reason
+    problem = cp.text_limit_problem(bc.compose_text(post_text, tags), platform)
+    if problem:
+        return None, None, problem
+    return post_text, tags, None
+
+
+def propose(profile, cfg):
+    """``(rows, skips)``: one row per item folder with a vertical mp4, a
+    caption and no Instagram row yet, in item order. Writes nothing."""
+    builder = caption_builder(cfg)
     names, _messages = yt.find_item_folders(cfg.content_root, cfg.item_prefix)
     have = queued_videos(profile)
     rows, skips = [], []
@@ -275,18 +300,9 @@ def propose(profile, cfg):
         except image_host.ImageHostError as exc:
             skips.append((name, str(exc)))
             continue
-        md = os.path.join(folder, "youtube.md")
-        if not os.path.isfile(md):
-            skips.append((name, "no youtube.md"))
-            continue
-        with open(md, encoding="utf-8-sig", errors="replace") as f:
-            post_text, tags, reason = builder(f.read())
+        post_text, tags, reason = caption_for(folder, builder, PLATFORM)
         if reason:
             skips.append((name, reason))
-            continue
-        problem = cp.text_limit_problem(bc.compose_text(post_text, tags), PLATFORM)
-        if problem:
-            skips.append((name, problem))
             continue
         rows.append({"date": "", "time_window": "", "post_text": post_text,
                      "tags": tags, CHANNEL.video_column: mp4, "source_item": name})

@@ -33,6 +33,7 @@ import json
 import logging
 import os
 import random
+import re
 from datetime import datetime, timedelta, timezone
 
 import requests
@@ -71,6 +72,28 @@ TIME_WINDOWS = {
 DEFAULT_WINDOWS = ("morning", "afternoon", "evening")
 
 DEFAULT_TIMEZONE = "America/Los_Angeles"
+
+#: A literal window, ``"HH:MM-HH:MM"`` in the posting timezone (S1b, D-056):
+#: what ``social-mirror`` puts on a row from the platform overlay's
+#: ``mirror.time_window``. The named windows above are unchanged.
+_LITERAL_WINDOW_RE = re.compile(
+    r"^([01]\d|2[0-3]):([0-5]\d)-([01]\d|2[0-3]):([0-5]\d)$")
+
+
+def window_spec(window):
+    """``(sh, sm, eh, em)`` for a named window or a literal ``HH:MM-HH:MM``
+    one whose end is after its start; None for anything else. Matching is
+    stripped and lower-cased."""
+    key = str(window or "").strip().lower()
+    if key in TIME_WINDOWS:
+        return TIME_WINDOWS[key]
+    m = _LITERAL_WINDOW_RE.match(key)
+    if not m:
+        return None
+    sh, sm, eh, em = (int(g) for g in m.groups())
+    if eh * 60 + em <= sh * 60 + sm:
+        return None
+    return sh, sm, eh, em
 
 
 class BufferError(RuntimeError):
@@ -151,8 +174,8 @@ def due_at(date_str, window, rng=None, tz=None, now=None):
     rng = rng or random
     tz = tz or posting_timezone()
 
-    key = (window or "").strip().lower()
-    if key not in TIME_WINDOWS:
+    spec = window_spec(window)
+    if spec is None:
         raise BufferError(
             "unknown time_window %r - expected one of %s"
             % (window, ", ".join(sorted(TIME_WINDOWS))))
@@ -162,7 +185,7 @@ def due_at(date_str, window, rng=None, tz=None, now=None):
         raise BufferError(
             "bad date %r - expected YYYY-MM-DD (%s)" % (date_str, exc)) from exc
 
-    sh, sm, eh, em = TIME_WINDOWS[key]
+    sh, sm, eh, em = spec
     start = datetime(day.year, day.month, day.day, sh, sm, tzinfo=tz)
     end = datetime(day.year, day.month, day.day, eh, em, tzinfo=tz)
     span = int((end - start).total_seconds())

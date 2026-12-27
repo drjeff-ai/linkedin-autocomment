@@ -85,6 +85,15 @@ Instagram through Buffer (I1, linkedin_automation/instagram_channel.py):
                       Never queues; fill date and time_window, then queue it
                       with --platform instagram.
 
+Mirroring YouTube Shorts (S1b, linkedin_automation/social_mirror.py, DEC-112):
+
+    social-mirror --profile P [--platform instagram|tiktok] [--dry-run]
+                      for each platform whose overlay has a `mirror` section,
+                      queue the oldest public YouTube Short not yet on it (one
+                      a day per platform), then send it through Buffer.
+                      youtube-schedule runs this at its end (not on a dry run);
+                      its failure does not change youtube-schedule's exit code.
+
 YouTube commenting (Y1, linkedin_automation/youtube_engage.py, DEC-061). Same
 gate and lock. engage posts at most one approved comment per run, and nothing
 here ever approves a draft:
@@ -142,6 +151,7 @@ from linkedin_automation import youtube_engage as ye  # noqa: E402
 from linkedin_automation import youtube_series as ys  # noqa: E402
 from linkedin_automation import youtube_plan as yplan  # noqa: E402
 from linkedin_automation import instagram_channel as ig  # noqa: E402
+from linkedin_automation import social_mirror  # noqa: E402
 
 load_dotenv()
 
@@ -325,6 +335,27 @@ def _youtube_plan_command(ap, args, name, out=print):
     return code
 
 
+def _mirror_after_schedule(profile, out=print):
+    """S1b: run social-mirror at the end of youtube-schedule when any platform
+    overlay has a ``mirror`` section. Its failure is printed and logged and
+    never changes youtube-schedule's exit code. Returns the mirror's exit
+    code, or None when it did not run."""
+    try:
+        if not social_mirror.any_mirrored(pm.get_profile_config(profile)):
+            return None
+        code, _s = social_mirror.run(profile, out=out)
+    except Exception as exc:  # the upload already happened; report, go on
+        logging.getLogger(__name__).exception("social-mirror %s crashed", profile)
+        out("social-mirror %s: FAILED (%s: %s); youtube-schedule's exit code is "
+            "unchanged" % (profile, type(exc).__name__, exc))
+        return social_mirror.EXIT_ERROR
+    if code:
+        logging.getLogger(__name__).error("social-mirror %s exited %d", profile, code)
+        out("social-mirror %s: exited %d; youtube-schedule's exit code is "
+            "unchanged" % (profile, code))
+    return code
+
+
 def main():
     _make_output_unicode_safe()
     ap = argparse.ArgumentParser(
@@ -339,13 +370,14 @@ def main():
         "youtube-move", "youtube-hold", "youtube-unhold", "youtube-retire",
         "youtube-title", "youtube-apply-plan",
         "youtube-grow", "youtube-find",
-        "youtube-draft", "youtube-engage", "youtube-morning", "instagram-from-youtube"])
+        "youtube-draft", "youtube-engage", "youtube-morning", "instagram-from-youtube",
+        "social-mirror"])
     ap.add_argument("--csv", help="the content calendar (schedule pass)")
     ap.add_argument("--channel-id",
                     help="Buffer channel id. Defaults to the resolved "
                          "value for --profile/--platform; pass it only "
                          "to override.")
-    ap.add_argument("--platform", default=platforms.DEFAULT,
+    ap.add_argument("--platform", default=None,
                     help="which platform's settings to resolve "
                          "(default linkedin)")
     ap.add_argument("--profile", default=None,
@@ -432,6 +464,12 @@ def main():
                     help="also append this run's log to this file")
     ap.add_argument("--verbose", action="store_true")
     args = ap.parse_args()
+    # None until here so social-mirror can tell "no --platform" (every
+    # mirrored platform) from an explicit one; every other pass gets the
+    # default it always had.
+    platform_given = args.platform
+    if args.platform is None:
+        args.platform = platforms.DEFAULT
 
     logging.basicConfig(level=logging.DEBUG if args.verbose else logging.INFO,
                         format="%(asctime)s %(levelname)s %(message)s")
@@ -454,6 +492,14 @@ def main():
         if not args.profile:
             ap.error("instagram-from-youtube needs --profile")
         code, _s = ig.from_youtube(args.profile, dry_run=args.dry_run)
+        return code
+
+    if args.pass_name == "social-mirror":
+        if not args.profile:
+            ap.error("social-mirror needs --profile")
+        # No --platform means every mirrored platform.
+        code, _s = social_mirror.run(args.profile, platform=platform_given,
+                                     dry_run=args.dry_run, out=out)
         return code
 
     if args.pass_name.startswith("youtube-"):
@@ -489,6 +535,8 @@ def main():
             # (no task change); it keeps the comment reserve.
             link_code, _l = ys.fill_links(args.profile, dry_run=args.dry_run, out=out)
             code = max(code, link_code)
+            if not args.dry_run:
+                _mirror_after_schedule(args.profile, out)
         elif name in ("replan", "links", "playlists"):
             code, _s = {"replan": ys.replan, "links": ys.fill_links,
                         "playlists": ys.sync_playlists}[name](
