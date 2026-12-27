@@ -461,6 +461,26 @@ for the counts.** Files on disk are derived output, never state.
   `youtube.md`. Without `--dry-run` it writes
   `data\<p>\instagram\proposed_reels.csv` for review and queues nothing.
   Fill in `date` and `time_window`, then queue it with `--platform instagram`.
+- Videos go to Buffer as uploaded assets: the mp4 is hosted on R2, then Buffer
+  fetches it from that URL (`uploads.buffer.com`). The profile's Buffer key
+  needs the `assets:write` and `assets:read` scopes.
+
+### TikTok posts through Buffer (S1)
+- The `tiktok` platform posts vertical mp4s only (`video_path`, up to 1 GB);
+  an image, a link, or a caption over 2,200 UTF-16 units is refused. No
+  profile is wired yet. To wire one, connect the TikTok account in Buffer and
+  add a `scheduled_posting.platforms.tiktok` overlay with the same keys as
+  Instagram's (`buffer_channel_id`, `identity_slug`, `buffer_api_key_env`,
+  `"drain": false`, `cadence`).
+
+### Mirroring YouTube Shorts (S1b)
+- Add `"mirror": {"from": "YYYY-MM-DD", "time_window": "HH:MM-HH:MM"}` to a
+  wired `instagram` or `tiktok` overlay. Then each public YouTube Short
+  published on or after `from` is queued there, oldest first, at most one a
+  day per platform, and sent through Buffer.
+- `.venv\Scripts\python.exe tools\run_scheduled_posts.py social-mirror --profile <p> [--platform instagram|tiktok] --dry-run`
+  shows what it would queue. `youtube-schedule` runs it after uploading; if the
+  mirror fails, youtube-schedule's exit code does not change.
 
 ### Instagram engagement (E2/E3, not live yet)
 - An Instagram adapter exists but has never run live: every selector is

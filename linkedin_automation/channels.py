@@ -79,8 +79,12 @@ YOUTUBE_API = "youtube_api"
 #: The one Buffer key variable a channel with a fixed key reads.
 FIXED_BUFFER_KEY_ENV = "BUFFER_API_KEY"
 
+#: A text limit counted in UTF-16 code units, the way Buffer counts TikTok
+#: captions (an emoji outside the BMP counts as two).
+UTF16 = "utf16"
+
 #: How a text limit's unit is named in a validation message.
-_UNIT_WORDS = {"chars": "characters"}
+_UNIT_WORDS = {"chars": "characters", UTF16: "UTF-16 units"}
 
 
 class UnknownChannel(ValueError):
@@ -172,6 +176,10 @@ class Channel:
     #: ``(profile_name) -> refusal or None``, run once per schedule pass
     #: before the identity gate. A refusal stops the pass with nothing sent.
     preflight: Optional[Callable[[Optional[str]], Optional[str]]] = None
+    #: A row with an image is refused: the channel posts video only (S1,
+    #: TikTok). Last, with a default, so every declaration before it is
+    #: unchanged.
+    images_refused: bool = False
 
     def __post_init__(self):
         names = [column.name for column in self.extra_columns]
@@ -355,8 +363,52 @@ INSTAGRAM = Channel(
     preflight=_instagram_preflight,
 )
 
+#: TikTok through Buffer (S1, D-056, DEC-112). Limits from Buffer's own pages:
+#: developers.buffer.com/guides/character-limits.html (read 2026-12-27):
+#: TikTok, 2,200 characters with a video, counted in UTF-16 units; one video;
+#: at least one media item; no hashtag cap stated. The general media guide
+#: (developers.buffer.com, read 2026-12-27) gives video files up to 1 GB.
+#: TikTok publishes no hashtag cap either, so none is counted here.
+TIKTOK_CAPTION_MAX = 2200
+#: 1 GB in decimal bytes, the smaller reading.
+TIKTOK_VIDEO_MAX_BYTES = 1000 * 1000 * 1000
+TIKTOK_VIDEO_COLUMN = "video_path"
+
+
+def _tiktok_preflight(profile_name):
+    # Imported here: tiktok_channel reads instagram_channel, which reads
+    # youtube_channel, which imports this module.
+    from . import tiktok_channel
+    return tiktok_channel.preflight_refusal(profile_name)
+
+
+TIKTOK = Channel(
+    id=platforms.TIKTOK,
+    label="TikTok",
+    # A caption link is not clickable on TikTok either.
+    link_placement=REFUSED,
+    text_limit=TextLimit(unit=UTF16, maximum=TIKTOK_CAPTION_MAX, url_cost=None),
+    identity_check=BUFFER_HANDLE,
+    config_layout=OVERLAY,
+    key_env=None,
+    state_path=PLATFORM_DIR,
+    reconcile_statuses=("sent", "error"),
+    extra_columns=(ExtraColumn(TIKTOK_VIDEO_COLUMN),),
+    # No metadata: every field of Buffer's TikTokPostMetadataInput
+    # (isAiGenerated, isBrandedContent, isBrandOrganic, title) is optional, and
+    # the docs name none a video post needs (DEC-115).
+    metadata_builder=None,
+    video_column=TIKTOK_VIDEO_COLUMN,
+    video_max_bytes=TIKTOK_VIDEO_MAX_BYTES,
+    media_required=True,
+    max_hashtags=None,
+    preflight=_tiktok_preflight,
+    images_refused=True,
+)
+
 #: Every declared channel, by id, in declaration order.
-CHANNELS = {c.id: c for c in (LINKEDIN, X, PINTEREST, YOUTUBE, INSTAGRAM)}
+CHANNELS = {c.id: c for c in (LINKEDIN, X, PINTEREST, YOUTUBE, INSTAGRAM,
+                              TIKTOK)}
 
 #: The channels Buffer publishes, by id. Every Buffer path iterates this, so
 #: a channel with another publisher never reaches a Buffer call.

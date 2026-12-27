@@ -60,7 +60,7 @@ def _hour_label(hour, minute):
 
 def window_hours(window, tz=None):
     """``'morning'`` -> ``'8-11 PT'``. None for a window that is not declared."""
-    spec = bc.TIME_WINDOWS.get(str(window or "").strip().lower())
+    spec = bc.window_spec(window)
     if spec is None:
         return None
     tz = tz or bc.posting_timezone()
@@ -125,7 +125,7 @@ def item_from_row(platform, key, rec, tz, row_view=None):
         time_label = "%s %s" % (when.strftime("%H:%M"), zone_name(tz))
     else:
         day = (row.get("date") or "").strip() or None
-        spec = bc.TIME_WINDOWS.get((window or "").lower())
+        spec = bc.window_spec(window)
         minute = spec[0] * 60 + spec[1] if spec else None
         hours = window_hours(window, tz) if window else None
         time_label = ("%s, %s" % (window.replace("_", " "), hours) if hours
