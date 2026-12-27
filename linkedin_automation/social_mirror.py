@@ -26,9 +26,9 @@ value is a :class:`MirrorConfigError` naming the key.
    date), with a vertical mp4 in the item's current folder that is in no row
    of this platform's state. Oldest publish time first.
 3. Queue at most one row per local day: if the platform already has a row
-   dated today or later, nothing is queued (DEC-114). Otherwise the oldest
+   dated today or later, nothing is queued (DEC-115). Otherwise the oldest
    candidate whose video and caption pass is queued for today in
-   ``time_window``, or tomorrow once today's window has begun (DEC-114).
+   ``time_window``, or tomorrow once today's window has begun (DEC-115).
    Captions follow ``instagram-from-youtube``'s rules
    (``instagram_channel.caption_for``); one over the platform's limits is
    skipped with the reason, never trimmed.
@@ -175,7 +175,7 @@ def row_on_or_after(state, day):
 
 def queue_day(conf, now, tz):
     """Today, or tomorrow once today's window has begun (a random minute is
-    drawn across the whole window and a past one is refused, DEC-114)."""
+    drawn across the whole window and a past one is refused, DEC-115)."""
     local = now.astimezone(tz)
     sh, sm, _eh, _em = bc.window_spec(conf["time_window"])
     if local.hour * 60 + local.minute >= sh * 60 + sm:

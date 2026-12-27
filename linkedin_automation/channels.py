@@ -396,7 +396,7 @@ TIKTOK = Channel(
     extra_columns=(ExtraColumn(TIKTOK_VIDEO_COLUMN),),
     # No metadata: every field of Buffer's TikTokPostMetadataInput
     # (isAiGenerated, isBrandedContent, isBrandOrganic, title) is optional, and
-    # the docs name none a video post needs (DEC-114).
+    # the docs name none a video post needs (DEC-115).
     metadata_builder=None,
     video_column=TIKTOK_VIDEO_COLUMN,
     video_max_bytes=TIKTOK_VIDEO_MAX_BYTES,

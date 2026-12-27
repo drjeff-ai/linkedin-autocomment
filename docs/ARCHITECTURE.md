@@ -2228,7 +2228,7 @@ I1's fields and S1a's video-by-id path:
   captions in UTF-16 code units, so an astral emoji is two);
   `text_limit_problem` counts `len(body.encode("utf-16-le")) // 2` for it;
 - `max_hashtags` None: neither Buffer nor TikTok publishes a cap;
-- `metadata_builder` None: no `metadata` key is sent (DEC-114).
+- `metadata_builder` None: no `metadata` key is sent (DEC-115).
 
 **Buffer's TikTok input** (D-055's introspection, 2026-12-27):
 `PostInputMetaData.tiktok: TikTokPostMetadataInput` with `isAiGenerated`,
@@ -2257,7 +2257,7 @@ its publisher lock and after `resolve_scheduled` succeeds and the drain is off:
   after `from` (local date), with a vertical mp4 in the item's current folder
   whose path is in no row of that platform's state; oldest publish time first;
 - if the platform has any row dated today or later, nothing is queued (one a
-  day per platform, sent or not, DEC-114). Otherwise the first candidate whose
+  day per platform, sent or not, DEC-115). Otherwise the first candidate whose
   video passes `read_video` and whose caption passes
   `instagram_channel.caption_for` (I1's `from_youtube` rule, shared) is queued
   with `queue_rows` for today, or tomorrow once today's window has begun;

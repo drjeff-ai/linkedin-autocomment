@@ -22,7 +22,7 @@ pass runs before anything is sent (:func:`preflight_refusal`):
 TikTok metadata: none is sent. Every field of Buffer's
 ``TikTokPostMetadataInput`` (isAiGenerated, isBrandedContent, isBrandOrganic,
 title "for photo posts") is optional, and Buffer's docs name none that a video
-post needs (DEC-114).
+post needs (DEC-115).
 """
 
 from . import instagram_channel as ig
