@@ -23,6 +23,11 @@ YOUTUBE = "youtube"
 #: other people's posts. No publishing channel, so not in ``ALL`` either.
 INSTAGRAM = "instagram"
 
+#: TikTok (S1, D-056, DEC-112): a Buffer publishing channel for vertical video,
+#: declared in ``channels.TIKTOK``. Like Instagram it is reached through
+#: ``channels.REGISTRY``, not ``ALL``.
+TIKTOK = "tiktok"
+
 #: Every Buffer and engagement platform id, in a fixed order.
 ALL = (LINKEDIN, X, PINTEREST)
 

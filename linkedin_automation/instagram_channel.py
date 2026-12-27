@@ -66,22 +66,27 @@ def _overlays(profile_cfg):
     return overlays if isinstance(overlays, dict) else {}
 
 
-def overlay_refusal(profile_cfg):
-    """Why the Instagram overlay cannot be used, or None. Reads config only."""
+def overlay_refusal(profile_cfg, platform=PLATFORM):
+    """Why the platform's overlay cannot be used, or None. Reads config only.
+
+    Shared by Instagram and TikTok (``tiktok_channel``): the same cadence and
+    ``drain: false`` rules, named for ``platform``."""
     from . import topup  # topup imports csv_pipeline; keep this module light
-    overlay = _overlays(profile_cfg).get(PLATFORM)
+    where = "scheduled_posting.platforms.%s" % platform
+    label = channels.get(platform).label
+    overlay = _overlays(profile_cfg).get(platform)
     if not isinstance(overlay, dict):
-        return "the profile has no %s section" % OVERLAY_WHERE
+        return "the profile has no %s section" % where
     if "cadence" not in overlay:
-        return ("%s has no cadence. Instagram needs one (topup's format) and "
-                "invents none" % OVERLAY_WHERE)
+        return ("%s has no cadence. %s needs one (topup's format) and "
+                "invents none" % (where, label))
     try:
-        topup.parse_cadence(overlay["cadence"], OVERLAY_WHERE + ".cadence")
+        topup.parse_cadence(overlay["cadence"], where + ".cadence")
     except topup.TopupRefused as exc:
         return str(exc)
     if overlay.get("drain") is not False:
-        return ("%s.drain must be false: nothing drains Instagram yet (got %r)"
-                % (OVERLAY_WHERE, overlay.get("drain")))
+        return ("%s.drain must be false: nothing drains %s yet (got %r)"
+                % (where, label, overlay.get("drain")))
     return None
 
 

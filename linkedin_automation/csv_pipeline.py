@@ -363,14 +363,20 @@ def validate_row(row, now=None, tz=None, platform=None):
         problems.append(str(exc))
 
     image = row_image_path(row)
+    if image and channel.images_refused:
+        problems.append("%s posts video only; remove image_path and give "
+                        "%s." % (channel.label, channel.video_column))
     if not image and channel.image_required:
         problems.append("%s needs an image: every pin is an image."
                         % channel.label)
     video = (str(row.get(channel.video_column) or "").strip()
              if channel.video_column else "")
     if channel.media_required and not image and not video:
-        problems.append("%s needs an image or a video (%s)."
-                        % (channel.label, channel.video_column))
+        problems.append("%s needs %s (%s)."
+                        % (channel.label,
+                           "a video" if channel.images_refused
+                           else "an image or a video",
+                           channel.video_column))
     if image and video:
         problems.append("%s posts one image or one video; this row has both."
                         % channel.label)
@@ -456,7 +462,10 @@ def text_limit_problem(body, platform=None):
                     % (channel.label, tags, channel.max_hashtags))
     if limit is None:
         return None
-    used = counted_length(body, limit.url_cost)
+    if limit.unit == channels.UTF16:
+        used = len(body.encode("utf-16-le")) // 2
+    else:
+        used = counted_length(body, limit.url_cost)
     if used <= limit.maximum:
         return None
     how_links_count = (

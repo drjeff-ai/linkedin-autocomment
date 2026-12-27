@@ -160,7 +160,7 @@ def problems(row):
 # ─── the declaration ───────────────────────────────────────────────────────
 
 def test_instagram_is_a_buffer_overlay_channel_after_pinterest():
-    assert list(channels.REGISTRY) == ["linkedin", "x", "pinterest", "instagram"]
+    assert list(channels.REGISTRY)[:4] == ["linkedin", "x", "pinterest", "instagram"]
     c = channels.get("instagram")
     assert (c.publisher, c.config_layout, c.key_env, c.identity_check,
             c.state_path, c.link_placement) == (
