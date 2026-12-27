@@ -354,6 +354,109 @@ def set_title(profile, item_id, title, dry_run=False, now=None, api=None, out=pr
     return yt._run(profile, "title", dry_run, out, body)
 
 
+# ── the description footer backfill (R21, DEC-114) ──────────────────────────
+
+def footer_candidates(state):
+    """Records with a video on YouTube that are neither retired nor failed,
+    oldest publish time first (no time last), then by id."""
+    recs = [r for r in state["items"].values()
+            if r.get("video_id") and r.get("status") not in (yt.RETIRED, yt.FAILED)]
+    return sorted(recs, key=lambda r: (r.get("publish_at") or "~", r["id"]))
+
+
+def _footer_one(profile, cfg, state, session, rec, parts, now, out, dry_run, result):
+    """Handle one record whose snippet was read. Raises OverBudget or a
+    YouTubeApiError for the caller to stop on."""
+    item_id = rec["id"]
+    current = (parts or {}).get("snippet")
+    if not current:
+        result["skipped"].append(item_id)
+        out("  SKIPPED: %s  YouTube does not return video %s" % (item_id, rec["video_id"]))
+        return
+    footer = yt.footer_for(item_id, cfg)
+    live = current.get("description") or ""
+    if footer in live:
+        if not dry_run and footer not in (rec.get("description") or ""):
+            # Added by hand on YouTube: the 3-hour guard rewrites the stored
+            # text, so it must carry the footer too.
+            rec["description"] = live
+            yt.save_state(profile, state)
+        result["had"].append(item_id)
+        out("  HAS FOOTER: %s" % item_id)
+        return
+    grown = yt.with_footer(live, footer)
+    if not yt.footer_fits(grown):
+        result["skipped"].append(item_id)
+        out("  FOOTER SKIPPED: %s (description would pass %d)"
+            % (item_id, yt.DESCRIPTION_LIMIT))
+        return
+    if not current.get("categoryId"):
+        result["skipped"].append(item_id)
+        out("  SKIPPED: %s  YouTube returned no categoryId; nothing was changed" % item_id)
+        return
+    if dry_run:
+        result["updated"].append(item_id)
+        result["units"] += ys.UPDATE_UNITS
+        out("  WOULD FOOTER: %s" % item_id)
+        return
+    # Every other snippet field goes back exactly as read.
+    snippet = {k: current[k] for k in SNIPPET_WRITABLE if k in current}
+    snippet["description"] = grown
+    session.call(ys.UPDATE_UNITS, "videos.update snippet", item_id,
+                 session.api.update_video_snippet, rec["video_id"], snippet)
+    # The 3-hour guard rewrites the stored description, so it must carry the footer.
+    rec["description"] = grown
+    rec["updated_at"] = yt.utc_z(now)
+    yt.save_state(profile, state)
+    result["updated"].append(item_id)
+    result["units"] += ys.UPDATE_UNITS
+    out("  FOOTER: %s" % item_id)
+
+
+def backfill_footer(profile, dry_run=False, now=None, api=None, out=print):
+    """``youtube-footer``: add the profile's ``description_footer`` to every
+    video on YouTube that lacks it, oldest first. Reads 50 snippets per
+    ``videos.list`` and writes one ``videos.update`` per video that needs it.
+    The comment reserve stays unspent: it stops cleanly on the limit and the
+    next run continues. A dry run makes only the list calls."""
+    now = now or datetime.now(timezone.utc)
+    api = api or youtube_api
+
+    def body(cfg, summary, tag, refuse):
+        if cfg.description_footer is None:
+            return refuse(yt.EXIT_REFUSED, "profile %r has no description_footer" % profile)
+        state = yt.load_state(profile)
+        session = ys._Session(profile, cfg, api, now)
+        recs = footer_candidates(state)
+        result = {"updated": [], "had": [], "skipped": [], "units": 0, "stopped": None}
+        for i in range(0, len(recs), ys.READ_BATCH):
+            chunk = recs[i:i + ys.READ_BATCH]
+            try:
+                read = session.call(ys.LIST_UNITS, "videos.list snippet", None,
+                                    session.api.video_parts, [r["video_id"] for r in chunk])
+                for rec in chunk:
+                    _footer_one(profile, cfg, state, session, rec,
+                                read.get(rec["video_id"]), now, out, dry_run, result)
+            except (youtube_api.YouTubeApiError, ys.OverBudget) as exc:
+                result["stopped"] = {"error": str(exc),
+                                     "quota": isinstance(exc, ys.OverBudget)}
+                out("  STOP: %s; the rest wait for the next run" % exc)
+                break
+        summary.update(result)
+        out("%s: %s %d, had it %d, skipped %d; quota %d of %d used%s on %s%s%s" % (
+            tag, "would update" if dry_run else "updated", len(result["updated"]),
+            len(result["had"]), len(result["skipped"]),
+            yt.quota_used(session.quota, yt.quota_day(now)), cfg.daily_limit,
+            yt.group_note(session.quota), yt.quota_day(now),
+            ", %d units %s" % (result["units"], "needed for the updates" if dry_run
+                               else "spent on updates"),
+            ", stopped (quota or error)" if result["stopped"] else ""))
+        stopped = result["stopped"]
+        return (yt.EXIT_ERROR if stopped and not stopped["quota"] else yt.EXIT_OK), summary
+
+    return yt._run(profile, "footer", dry_run, out, body)
+
+
 # ── plan files ──────────────────────────────────────────────────────────────
 
 def load_plan(path):

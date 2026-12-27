@@ -2098,6 +2098,35 @@ are not posting lines.
 the end of `tests/test_youtube_posting.py`; disabling `_apply_lead_series`
 turns 7 of the lead tests red.*
 
+**Description footer (R21, D-057, DEC-114).** The youtube overlay key
+`description_footer` is `{lines, page_line, page_default, pages}`, validated
+at load into a frozen `DescriptionFooter` (`_description_footer`): a
+non-empty list of one-line strings, no `<` or `>`, `{page}` exactly once and
+only in `lines[page_line]`, `pages` keyed by `XX-NNN` prefix (case-insensitive,
+no duplicates). `footer_for(item_id, cfg)` joins the lines with `\n`, with
+`{page}` replaced by `pages[prefix]` or `page_default` (an id with no `XX-NNN`
+prefix, such as `bco-eg-004`, takes the default); None when the key is absent.
+`with_footer(description, footer)` is `description.rstrip() + "\n\n" + footer`,
+unchanged when the footer is already in the text. **Upload:** `upload_item`
+appends it after the placeholders are filled and stores the result as the
+record's description (so the 3-hour guard, which rewrites the stored text,
+keeps it); when that would pass 5,000 characters or bytes the upload goes
+without it and prints `FOOTER SKIPPED: <id> (description would pass 5000)`.
+**Backfill:** `youtube-footer --profile P [--dry-run]`
+(`youtube_plan.backfill_footer`) takes every record with a `video_id` that is
+not retired or failed, oldest `publish_at` first, reads the snippets 50 to a
+`videos.list` (1 unit), and for each live description lacking the footer sends
+`videos.update part=snippet` (50) with the snippet exactly as read plus the
+footer; it then stores the new text in the record. It uses the normal
+`_Session` with the comment reserve kept, so it stops cleanly on the limit
+(exit 0) and the next run continues; an API error stops it with exit 1. A dry
+run makes only the list calls. The footer carries no `[LINK` text, so
+`guard_candidates` never counts it and `drop_link_lines` never drops it.
+
+*Verification anchor (10.13, R21): 2026-12-27, branch `r21-description-footer`;
+`tests/test_youtube_footer.py` (Google mocked, network refused); neutering
+the upload append and the backfill's text turns 13 of its tests red.*
+
 *Verification anchor (10.13, R18 and R18b): 2026-12-21, branch
 `r18-quota-group`; `tests/test_youtube_quota_group.py` (Google mocked, four real
 processes charging one group ledger).*

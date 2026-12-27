@@ -134,7 +134,9 @@ CONFIG_KEYS = {"vp_brand", "vp_root", "channel_id", "content_root",
                # straight after the latest dated one.
                "lead_series",
                # R18 (DEC-107): profiles on one Google Cloud project share a ledger.
-               "quota_group"}
+               "quota_group",
+               # R21 (DEC-114): a fixed footer for every description.
+               "description_footer"}
 REQUIRED_KEYS = ("vp_brand", "vp_root", "channel_id", "content_root",
                  "publish_time", "tz")
 QUOTA_KEYS = {"daily_limit", "upload_units", "comment_units", "thumbnail_units",
@@ -191,6 +193,8 @@ class YouTubeConfig:
     lead_series: tuple = ()
     #: Item prefixes of the other profiles on this ``content_root`` (R18b).
     sibling_prefixes: tuple = ()
+    #: R21 (DEC-114): a :class:`DescriptionFooter`, or None.
+    description_footer: object = None
 
 
 def _positive_int(value, where):
@@ -256,6 +260,8 @@ def youtube_config(profile, profile_cfg=None) -> YouTubeConfig:
         raise YouTubeRefused("%s.lead_series must be a list of non-empty strings, "
                              "got %r" % (where, lead))
     group = _quota_group(raw, where)
+    footer = _description_footer(raw.get("description_footer"),
+                                 where + ".description_footer")
     siblings = _sibling_prefixes(profile, raw["content_root"], item_prefix)
     return YouTubeConfig(
         profile=profile,
@@ -284,7 +290,114 @@ def youtube_config(profile, profile_cfg=None) -> YouTubeConfig:
         extra_hour=int(em.group(1)), extra_minute=int(em.group(2)),
         quota_group=group, extra_videos=extra_videos, sibling_prefixes=siblings,
         lead_series=tuple(f.strip() for f in lead),
+        description_footer=footer,
     )
+
+
+# ── the description footer (R21, DEC-114) ───────────────────────────────────
+
+PAGE_PLACEHOLDER = "{page}"
+FOOTER_KEYS = {"lines", "page_line", "page_default", "pages"}
+FOOTER_ITEM_RE = re.compile(r"^([A-Za-z]+-\d+)(?:-|$)")
+#: YouTube's own limit on a description; the footer is skipped, never cut,
+#: when adding it would pass this.
+DESCRIPTION_LIMIT = 5000
+
+
+@dataclass(frozen=True)
+class DescriptionFooter:
+    """``lines`` with ``{page}`` in ``lines[page_line]``; ``pages`` is
+    ``((ITEM_PREFIX, url), ...)`` with upper-case prefixes."""
+    lines: tuple
+    page_line: int
+    page_default: str
+    pages: tuple
+
+
+def _footer_text(value, where):
+    if not isinstance(value, str) or not value.strip():
+        raise YouTubeRefused("%s must be a non-empty string, got %r" % (where, value))
+    if "<" in value or ">" in value:
+        raise YouTubeRefused("%s: YouTube refuses < and > in a description" % where)
+    if LINK_MARK in value:
+        raise YouTubeRefused("%s must not hold %s (the link guard would drop it)"
+                             % (where, LINK_MARK))
+    if "\n" in value or "\r" in value:
+        raise YouTubeRefused("%s must be one line, got %r" % (where, value))
+    return value
+
+
+def _description_footer(raw, where):
+    """A validated :class:`DescriptionFooter`, or None when the key is absent."""
+    if raw is None:
+        return None
+    if not isinstance(raw, dict):
+        raise YouTubeRefused("%s must be an object" % where)
+    unknown = sorted(set(raw) - FOOTER_KEYS)
+    missing = sorted(FOOTER_KEYS - set(raw))
+    if unknown or missing:
+        raise YouTubeRefused("%s takes exactly %s (unknown: %s; missing: %s)"
+                             % (where, ", ".join(sorted(FOOTER_KEYS)),
+                                ", ".join(unknown) or "none", ", ".join(missing) or "none"))
+    lines = raw["lines"]
+    if not isinstance(lines, list) or not lines:
+        raise YouTubeRefused("%s.lines must be a non-empty list of strings" % where)
+    lines = tuple(_footer_text(x, "%s.lines[%d]" % (where, i)) for i, x in enumerate(lines))
+    at = raw["page_line"]
+    if isinstance(at, bool) or not isinstance(at, int) or not 0 <= at < len(lines):
+        raise YouTubeRefused("%s.page_line must be an index into lines (0 to %d), got %r"
+                             % (where, len(lines) - 1, at))
+    for i, line in enumerate(lines):
+        if (PAGE_PLACEHOLDER in line) != (i == at):
+            raise YouTubeRefused("%s: %s must be in lines[%d] (page_line) and nowhere "
+                                 "else; see lines[%d]" % (where, PAGE_PLACEHOLDER, at, i))
+    if lines[at].count(PAGE_PLACEHOLDER) != 1:
+        raise YouTubeRefused("%s: lines[%d] must hold %s exactly once"
+                             % (where, at, PAGE_PLACEHOLDER))
+    default = _footer_text(raw["page_default"], where + ".page_default")
+    pages = raw["pages"]
+    if not isinstance(pages, dict):
+        raise YouTubeRefused("%s.pages must be an object of item prefix to url" % where)
+    seen = {}
+    for key, url in pages.items():
+        if not isinstance(key, str) or not re.fullmatch(r"[A-Za-z]+-\d+", key):
+            raise YouTubeRefused("%s.pages: %r is not an item prefix like CO-001"
+                                 % (where, key))
+        if key.upper() in seen:
+            raise YouTubeRefused("%s.pages: %s is listed twice" % (where, key.upper()))
+        seen[key.upper()] = _footer_text(url, "%s.pages[%s]" % (where, key))
+    return DescriptionFooter(lines, at, default, tuple(sorted(seen.items())))
+
+
+def footer_prefix(item_id):
+    """The ``XX-NNN`` part of an item id, upper-cased, or None (``bco-eg-004``)."""
+    m = FOOTER_ITEM_RE.match(item_id or "")
+    return m.group(1).upper() if m else None
+
+
+def footer_for(item_id, cfg):
+    """The footer text for ``item_id`` (lines joined with newlines, ``{page}``
+    filled), or None when the profile has no ``description_footer``. Pure."""
+    footer = getattr(cfg, "description_footer", None)
+    if footer is None:
+        return None
+    page = dict(footer.pages).get(footer_prefix(item_id), footer.page_default)
+    return "\n".join(line.replace(PAGE_PLACEHOLDER, page) if i == footer.page_line
+                     else line for i, line in enumerate(footer.lines))
+
+
+def with_footer(description, footer):
+    """``description`` with ``footer`` after a blank line; unchanged when it
+    already holds the footer exactly. Pure."""
+    if not footer or footer in (description or ""):
+        return description
+    return (description or "").rstrip() + "\n\n" + footer
+
+
+def footer_fits(description):
+    """False when ``description`` passes YouTube's limit, in characters or UTF-8 bytes."""
+    return (len(description) <= DESCRIPTION_LIMIT
+            and len(description.encode("utf-8")) <= DESCRIPTION_LIMIT)
 
 
 def _overlay(cfg):
@@ -2248,6 +2361,17 @@ def upload_item(profile, cfg, state, ledger, item_id, service, api, now, out):
     # rest go up as they are (the video is private) and are recorded, for
     # fill_links or the 3-hour guard (DEC-091(3)).
     filled, left = fill_placeholders(rec.get("description"), rec, link_targets(state))
+    # R21 (DEC-114): the profile's footer, unless it would pass YouTube's limit.
+    footer = footer_for(item_id, cfg)
+    if footer:
+        grown = with_footer(filled, footer)
+        if footer_fits(grown):
+            filled = grown
+        else:
+            msg = "FOOTER SKIPPED: %s (description would pass %d)" % (item_id,
+                                                                      DESCRIPTION_LIMIT)
+            out("  " + msg)
+            logger.warning(msg)
     rec["description"] = filled
     rec["unresolved_links"] = left or None
     rec.update(status=ATTEMPTING, attempt_started_at=utc_z(now), error=None,
