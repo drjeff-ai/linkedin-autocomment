@@ -405,6 +405,11 @@ for the counts.** Files on disk are derived output, never state.
   title, verbatim. `youtube-apply-plan --profile P --plan F.json [--dry-run]`
   applies a whole plan (retire, moves, holds, titles) and refuses before any
   call if it does not fit today's quota.
+  `youtube-footer --profile P [--dry-run]` adds the profile's
+  `description_footer` (a key of its YouTube overlay in `profile_config.json`)
+  to every video on YouTube that lacks it, oldest first; new uploads carry it
+  already. It keeps the comment reserve and stops cleanly on the quota limit;
+  a dry run makes only the list calls.
 - Tasks: the daily upload task runs intake, schedule and links. The Engage task
   runs the 3-hour link check, and the Morning task drafts pinned comments.
   Replan, playlists and thumbnails run only when you run them.

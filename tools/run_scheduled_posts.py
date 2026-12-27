@@ -68,6 +68,10 @@ and the channel's publisher lock; none is run by any task or drain:
     youtube-title     --profile P --item ID --title TEXT [--dry-run]
                       change one video's title, verbatim; it wins over
                       youtube.md from then on
+    youtube-footer    --profile P [--dry-run]
+                      add the profile's description_footer to every video on
+                      YouTube that lacks it, oldest first (R21, DEC-114); a
+                      dry run makes only the list calls
     youtube-apply-plan --profile P --plan F.json [--dry-run]
                       a posting plan: retire, moves, holds, titles; refuses
                       before any call if it does not fit today's quota
@@ -368,7 +372,7 @@ def main():
         "youtube-cutover", "youtube-thumbnails", "youtube-discover", "youtube-watch",
         "youtube-series", "youtube-replan", "youtube-links", "youtube-playlists",
         "youtube-move", "youtube-hold", "youtube-unhold", "youtube-retire",
-        "youtube-title", "youtube-apply-plan",
+        "youtube-title", "youtube-apply-plan", "youtube-footer",
         "youtube-grow", "youtube-find",
         "youtube-draft", "youtube-engage", "youtube-morning", "instagram-from-youtube",
         "social-mirror"])
@@ -520,6 +524,9 @@ def main():
             code, _s = ys.move_item(args.profile, args.item,
                                     ys.MODE_EXTRA if args.extra else ys.MODE_BUMP,
                                     date=args.date, dry_run=args.dry_run, out=out)
+            return code
+        if name == "footer":
+            code, _s = yplan.backfill_footer(args.profile, dry_run=args.dry_run, out=out)
             return code
         if name in ("hold", "unhold", "retire", "title", "apply-plan"):
             return _youtube_plan_command(ap, args, name, out=out)
