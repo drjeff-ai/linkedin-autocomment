@@ -127,6 +127,37 @@ def test_the_removed_text_is_read_from_the_page_not_guessed_at(poster):
     assert "no longer available" in poster.last_navigation["reason"]
 
 
+def test_the_post_not_found_page_is_a_gone_post(poster):
+    """LinkedIn's current deleted-post page (DEC-120): h2 + p inside <main>."""
+    poster.driver = PageDriver(
+        POST_URL,
+        {"main": [FakeEl("Post not found\nThis post was deleted or removed")]})
+    assert poster.navigate_to_post(POST_URL) is False
+    assert poster.last_navigation["outcome"] == poster.NAV_UNAVAILABLE
+    assert "post not found" in poster.last_navigation["reason"]
+
+
+def test_each_new_phrase_alone_is_enough(poster):
+    for text in ("Post not found", "This post was deleted or removed"):
+        poster.driver = PageDriver(POST_URL, {"main": [FakeEl(text)]})
+        outcome, _ = poster.classify_navigation(POST_URL)
+        assert outcome == poster.NAV_UNAVAILABLE, text
+
+
+def test_a_page_with_neither_phrase_stays_unclear(poster):
+    poster.driver = PageDriver(POST_URL, {"main": [FakeEl("Something else")]})
+    outcome, _ = poster.classify_navigation(POST_URL)
+    assert outcome == poster.NAV_UNCLEAR
+
+
+def test_the_new_phrases_outside_the_scopes_are_ignored(poster):
+    poster.driver = PageDriver(
+        POST_URL, {"aside": [FakeEl("Post not found")],
+                   "div.other": [FakeEl("This post was deleted or removed")]})
+    outcome, _ = poster.classify_navigation(POST_URL)
+    assert outcome == poster.NAV_UNCLEAR
+
+
 # ─── the refusals: everything that must NOT be marked terminal ───────────────
 
 def test_a_login_wall_is_never_a_gone_post(poster):
