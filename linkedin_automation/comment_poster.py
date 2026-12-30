@@ -463,6 +463,10 @@ class LinkedInCommentPoster:
         "page doesn't exist",
         "post has been deleted",
         "no longer exists",
+        # Captured 2026-12-30: <h2>Post not found</h2> + <p>This post was
+        # deleted or removed</p> inside <main> (DEC-120).
+        "post not found",
+        "this post was deleted or removed",
     )
     #: Where that text is looked for. Never the whole page_source: that carries
     #: script and JSON payloads which can contain anything at all.
