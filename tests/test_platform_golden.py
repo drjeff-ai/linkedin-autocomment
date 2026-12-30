@@ -390,7 +390,7 @@ def test_the_corpus_covers_every_branch_it_exists_to_pin():
     assert probes["<x>"]["resolve_scheduled"]["returned"]["channel_id"] \
         == "chan_x_golden"
     assert probes["<linkedin>"]["settings_view"]["returned"][
-        "buffer_api_key_env_editable"] is False
+        "buffer_api_key_env_editable"] is True  # DEC-118: optional per profile
     assert probes["<x>"]["settings_view"]["returned"][
         "buffer_api_key_env_editable"] is True
 

@@ -558,7 +558,9 @@ def update_profile_config_route(name):
     # This editor can write the same field as the Buffer settings form.
     section = body.get("scheduled_posting")
     overlays = section.get("platforms") if isinstance(section, dict) else None
-    for overlay in (overlays.values() if isinstance(overlays, dict) else ()):
+    # The flat section is LinkedIn's (DEC-118), checked like any overlay.
+    holders = [section] + list(overlays.values() if isinstance(overlays, dict) else ())
+    for overlay in holders:
         key_env = overlay.get("buffer_api_key_env") if isinstance(overlay, dict) else None
         if pm.buffer_key_env_rejected(key_env):
             return jsonify({"error": _key_env_refusal(key_env)}), 400
@@ -2109,23 +2111,36 @@ def _scheduled_settings_view(profile_name, platform):
     ``resolve_scheduled`` succeeding, so an incomplete pair still shows what
     IS saved (the whole point of a settings form) instead of nothing.
 
-    LinkedIn's ``buffer_api_key_env`` is fixed (``BUFFER_API_KEY``) and not
-    editable here - ``resolve_scheduled``'s LinkedIn branch never reads a
-    config field for it (profile_manager.py), so exposing one would be dead
-    config: it would be tuned and believed and do nothing
-    (docs/PRINCIPLES.md §2). A platform with no overlay yet behaves exactly
-    like one with every field blank, so a brand-new platform can be filled in
-    from scratch.
+    LinkedIn's ``buffer_api_key_env`` is the flat optional field (DEC-118):
+    blank shows the fixed ``BUFFER_API_KEY`` it falls back to; a name set is
+    shown, and is required to be set in the environment, as
+    ``resolve_scheduled`` requires it. A platform with no overlay yet behaves
+    exactly like one with every field blank, so a brand-new platform can be
+    filled in from scratch.
     """
     section = (pm.get_profile_config(profile_name) or {}).get("scheduled_posting")
     section = section if isinstance(section, dict) else {}
     channel = channels.resolve(platform)
+    key_env_editable = channel.key_env_editable
+    key_env_required = channel.key_env_editable
 
     if channel.config_layout == channels.FLAT:
         channel_id = pm.scheduled_config_str(section.get("buffer_channel_id"))
         identity_slug = pm.scheduled_config_str(section.get("identity_slug"))
-        api_key_env = channel.key_env
+        key_env_editable = True
+        raw_key_env = section.get("buffer_api_key_env")
+        named = pm.scheduled_key_env(raw_key_env)
+        api_key_env = named or channel.key_env
+        # Only a NAMED variable is hard-required, as in resolve_scheduled; the
+        # fixed fallback still is not (buffer_client raises at use time).
+        key_env_required = bool(pm.scheduled_config_str(raw_key_env))
         key_env_problem = None
+        if pm.buffer_key_env_rejected(raw_key_env):
+            api_key_env = ""
+            key_env_problem = ("The saved buffer_api_key_env is not allowed, so "
+                               "scheduling refuses and nothing is sent to "
+                               "Buffer. Only %s can be used."
+                               % pm.BUFFER_KEY_ENV_RULE)
     else:
         overlays = section.get("platforms")
         overlay = (overlays or {}).get(platform) if isinstance(overlays, dict) else None
@@ -2156,7 +2171,7 @@ def _scheduled_settings_view(profile_name, platform):
     # BUFFER_API_KEY being missing (a caller that needs it gets buffer_client's
     # own error at use time), so this mirrors that rather than inventing a
     # stricter gate than the one that actually runs.
-    if channel.key_env_editable:
+    if key_env_required:
         if not api_key_env:
             missing.append("buffer_api_key_env")
         elif not api_key_env_set:
@@ -2167,7 +2182,7 @@ def _scheduled_settings_view(profile_name, platform):
         "buffer_channel_id": channel_id,
         "identity_slug": identity_slug,
         "buffer_api_key_env": api_key_env,
-        "buffer_api_key_env_editable": channel.key_env_editable,
+        "buffer_api_key_env_editable": key_env_editable,
         "api_key_env_set": api_key_env_set,
         "key_env_problem": key_env_problem,
         "missing": missing,
@@ -2306,14 +2321,22 @@ def scheduled_settings_save(profile_name):
                      "never the key itself." % (api_key_env, platform.upper())
         }), 400
 
+    stored = pm.read_stored_config(profile_name)
     if channel.config_layout == channels.FLAT:
-        if api_key_env and api_key_env != channel.key_env:
-            return jsonify({
-                "error": "%s's Buffer key variable is fixed (%s) and "
-                         "cannot be changed per profile."
-                         % (channel.label, channel.key_env)}), 400
+        if pm.buffer_key_env_rejected(api_key_env):
+            return jsonify({"error": _key_env_refusal(api_key_env)}), 400
         patch = {"scheduled_posting": {"buffer_channel_id": channel_id,
                                        "identity_slug": identity_slug}}
+        # Blank, or the fixed name itself, means "the fixed variable" and is
+        # stored blank, so the profile resolves exactly as one that never had
+        # the field (DEC-118). A profile without the field does not gain it.
+        if api_key_env == channel.key_env:
+            api_key_env = ""
+        stored_section = stored.get("scheduled_posting")
+        has_field = (isinstance(stored_section, dict)
+                     and "buffer_api_key_env" in stored_section)
+        if api_key_env or has_field:
+            patch["scheduled_posting"]["buffer_api_key_env"] = api_key_env
     else:
         if pm.buffer_key_env_rejected(api_key_env):
             return jsonify({"error": _key_env_refusal(api_key_env)}), 400
@@ -2322,7 +2345,6 @@ def scheduled_settings_save(profile_name):
             "identity_slug": identity_slug,
             "buffer_api_key_env": api_key_env}}}}
 
-    stored = pm.read_stored_config(profile_name)
     pm.save_profile_config(profile_name, pm._deep_merge(stored, patch))
 
     return jsonify({"ok": True,

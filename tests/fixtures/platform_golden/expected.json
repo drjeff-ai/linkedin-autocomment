@@ -438,7 +438,7 @@
         "returned": {
           "api_key_env_set": true,
           "buffer_api_key_env": "BUFFER_API_KEY",
-          "buffer_api_key_env_editable": false,
+          "buffer_api_key_env_editable": true,
           "buffer_channel_id": "chan_li_golden",
           "configured": true,
           "identity_slug": "li-golden",

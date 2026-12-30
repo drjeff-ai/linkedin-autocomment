@@ -449,6 +449,14 @@ for the counts.** Files on disk are derived output, never state.
   21:00, logging to `data/logs/youtube-engage.log`. Run it yourself; nothing
   registers it for you. Approval stays yours, per draft, in Review.
 
+### LinkedIn's Buffer key per profile (L1)
+- LinkedIn reads `BUFFER_API_KEY` unless the profile names another variable in
+  `scheduled_posting.buffer_api_key_env` (flat, beside `buffer_channel_id`).
+  It must be `BUFFER_API_KEY_<SUFFIX>` and set in `.env`; if it is missing,
+  every LinkedIn Buffer path refuses rather than using `BUFFER_API_KEY`, which
+  belongs to another Buffer account. The Buffer settings form edits it.
+  Profile `jeff` uses `BUFFER_API_KEY_JEFF`.
+
 ### Instagram posts through Buffer (I1)
 - Images and Reels go through Buffer like Pinterest, on the `instagram`
   platform. No profile is wired yet. To wire one, connect an Instagram
