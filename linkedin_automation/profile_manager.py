@@ -633,6 +633,39 @@ def buffer_key_env_rejected(value) -> bool:
     return bool(scheduled_config_str(value)) and not scheduled_key_env(value)
 
 
+def _flat_key(section: Dict, channel, platform: str, profile_name, env):
+    """``(api_key_env, api_key)`` for a flat channel (LinkedIn, DEC-118).
+
+    Absent or blank ``scheduled_posting.buffer_api_key_env``: the channel's
+    fixed variable, and a missing value is ``None``, exactly as before. A name
+    set and allowed is read, and a missing value raises naming it. A name set
+    and not allowed raises without reading it or echoing it. A set name never
+    falls back to the fixed variable: that key belongs to another Buffer
+    account, and the post would go out as the wrong person.
+    """
+    raw = section.get("buffer_api_key_env")
+    if not scheduled_config_str(raw):
+        return channel.key_env, (env.get(channel.key_env) or "").strip() or None
+    if buffer_key_env_rejected(raw):
+        raise ScheduledConfigError(
+            "scheduled_posting.buffer_api_key_env is not an allowed name, so "
+            "the variable it names was not read. That variable's value would "
+            "go to Buffer as the API key, so only %s is accepted."
+            % BUFFER_KEY_ENV_RULE)
+    key_env = scheduled_key_env(raw)
+    api_key = (env.get(key_env) or "").strip()
+    if not api_key:
+        raise ScheduledConfigError(
+            "%s is not set (or is empty), so the Buffer key for platform %r on "
+            "profile %r cannot be resolved. Add it to .env (it is never "
+            "committed), or clear scheduled_posting.buffer_api_key_env to use "
+            "%s. It does not fall back to %s on its own: that is another "
+            "Buffer account's key."
+            % (key_env, platform, profile_name or get_default_profile_name(),
+               channel.key_env, channel.key_env))
+    return key_env, api_key
+
+
 def resolve_scheduled(profile_name: str = None,
                       platform: str = platforms.DEFAULT,
                       env=None) -> Dict:
@@ -644,7 +677,10 @@ def resolve_scheduled(profile_name: str = None,
     **LinkedIn resolves exactly as it did before this function existed.** Its
     settings are the flat `scheduled_posting` fields, stripped as the dashboard
     always did (a non-string reads as blank, see ``scheduled_config_str``), and
-    its key is the bare ``BUFFER_API_KEY``. `tests/fixtures/scheduled_resolution_golden.json`
+    its key is the bare ``BUFFER_API_KEY`` unless the profile names another
+    with ``scheduled_posting.buffer_api_key_env`` (DEC-118, ``_flat_key``: a
+    named variable is required, held to ``BUFFER_KEY_ENV_RULE``, and never
+    falls back to the bare one). `tests/fixtures/scheduled_resolution_golden.json`
     is a snapshot taken from the pre-change code and is asserted against, so a
     drift here fails rather than being argued about.
 
@@ -680,14 +716,15 @@ def resolve_scheduled(profile_name: str = None,
     channel = channels.resolve(platform)
 
     if channel.config_layout == channels.FLAT:
-        # The legacy path, unchanged. Note it reads the FLAT fields even if a
-        # "linkedin" overlay were added later: moving LinkedIn under the
-        # overlay is a migration, and this function does not perform one.
-        # A flat channel's key variable is fixed by its declaration.
+        # The legacy path. Note it reads the FLAT fields even if a "linkedin"
+        # overlay were added later: moving LinkedIn under the overlay is a
+        # migration, and this function does not perform one.
+        key_env, api_key = _flat_key(section, channel, platform, profile_name,
+                                     env)
         return {
             "platform": platform,
-            "api_key": (env.get(channel.key_env) or "").strip() or None,
-            "api_key_env": channel.key_env,
+            "api_key": api_key,
+            "api_key_env": key_env,
             "channel_id": scheduled_config_str(section.get("buffer_channel_id")),
             "identity_slug": scheduled_config_str(section.get("identity_slug")),
             "drain": section.get("drain"),

@@ -648,7 +648,10 @@ def main():
         return 2
 
     try:
+        # key=: the profile's resolved Buffer key (DEC-118). Without it the
+        # publish check would read the bare BUFFER_API_KEY, another account's.
         results = cp.comment_pass(state, profile_name=args.profile,
+                                  key=resolved["api_key"],
                                   platform=args.platform,
                                   expect_slug=expect_identity,
                                   wait=args.wait,

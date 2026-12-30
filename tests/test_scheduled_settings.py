@@ -75,7 +75,9 @@ def test_secret_shaped_values_are_rejected(value):
 
 # ─── GET /settings ──────────────────────────────────────────────────────────
 
-def test_linkedin_settings_report_the_fixed_key_env(client):
+def test_linkedin_settings_report_the_default_key_env(client):
+    """No name saved: the bare variable it falls back to, editable since
+    DEC-118 (tests/test_linkedin_key_env.py covers a saved name)."""
     _config("p", scheduled_posting={
         "buffer_channel_id": "chan_li", "identity_slug": "example-person"})
     d = client.get("/api/scheduled/p/settings").get_json()
@@ -83,7 +85,7 @@ def test_linkedin_settings_report_the_fixed_key_env(client):
     assert d["buffer_channel_id"] == "chan_li"
     assert d["identity_slug"] == "example-person"
     assert d["buffer_api_key_env"] == "BUFFER_API_KEY"
-    assert d["buffer_api_key_env_editable"] is False
+    assert d["buffer_api_key_env_editable"] is True
 
 
 def test_a_never_configured_x_overlay_reports_blank_not_an_error(client,
@@ -242,13 +244,16 @@ def test_pasting_a_key_value_into_the_env_name_field_is_rejected(client):
         "a1b2c3d4e5f6g7h8i9j0buffersecretlookingvalue"
 
 
-def test_linkedins_fixed_key_env_cannot_be_changed(client):
+def test_linkedins_key_env_can_name_another_buffer_key(client):
+    """DEC-118: was refused as fixed; a name inside the rule now saves."""
     _config("p", scheduled_posting={"buffer_channel_id": "chan_li"})
     res = client.post("/api/scheduled/p/settings", json={
         "buffer_channel_id": "chan_li", "identity_slug": "example-person",
         "buffer_api_key_env": "BUFFER_API_KEY_ALT"})
-    assert res.status_code == 400
-    assert "fixed" in res.get_json()["error"]
+    assert res.status_code == 200
+    with open(pm.get_config_path("p"), encoding="utf-8") as f:
+        stored = json.load(f)["scheduled_posting"]
+    assert stored["buffer_api_key_env"] == "BUFFER_API_KEY_ALT"
 
 
 def test_linkedins_own_fixed_value_is_accepted_as_a_noop(client):

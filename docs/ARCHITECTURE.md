@@ -1216,12 +1216,26 @@ Both checks run; neither substitutes for the other.
 ### 10.4 Config resolution — LinkedIn is flat, every other platform is an overlay
 
 `profile_manager.resolve_scheduled(profile_name, platform)`
-(`profile_manager.py:422`) is the one place `(profile, platform)` becomes
+(`profile_manager.py:669`) is the one place `(profile, platform)` becomes
 usable settings (`api_key`, `channel_id`, `identity_slug`, `drain`).
 **LinkedIn resolves exactly as it always has** — the flat `scheduled_posting.*`
 fields, key from the bare `BUFFER_API_KEY`, missing key tolerated (`api_key`
 comes back `None` rather than raising, since resolving a channel id must not
-fail on an unrelated variable). **Every other platform requires its own
+fail on an unrelated variable). **One exception (L1, DEC-118):** a profile may
+name its own LinkedIn key with the optional flat
+`scheduled_posting.buffer_api_key_env` (`_flat_key`), so one install posts to
+LinkedIn accounts in different Buffer accounts (jeff: `BUFFER_API_KEY_JEFF`).
+Absent or blank is the bare variable exactly as above, and the golden fixture
+is unchanged. A name set is held to the same rule as an overlay's: outside it,
+`ScheduledConfigError` without reading or echoing it; inside it but unset or
+blank, `ScheduledConfigError` naming the variable. A set name never falls back
+to `BUFFER_API_KEY`, which is another account's key. Every LinkedIn Buffer call
+(dashboard queue, reconcile, preflight, connection test, Schedule job, post
+drain, CLI schedule and comment pass, top-up, topical, mirror, books) passes
+`resolved["api_key"]` explicitly; `tests/test_linkedin_key_env.py` holds a
+sentinel in `BUFFER_API_KEY` and asserts at the transport that it never goes
+out for such a profile. The settings form shows LinkedIn's key name editable;
+saving `BUFFER_API_KEY` or blank stores blank. **Every other platform requires its own
 `scheduled_posting.platforms.<platform>` overlay** naming its own
 `buffer_api_key_env`, and raises `ScheduledConfigError` if the overlay, the key
 variable name, or the variable's value is missing — there is no fallback to
@@ -1230,6 +1244,10 @@ token, so only `BUFFER_API_KEY` or `BUFFER_API_KEY_<SUFFIX>` is ever read: any
 other name raises here, whether it came through the dashboard or a hand edit. An unknown platform with no overlay is an error, not a
 silent LinkedIn default: returning LinkedIn's channel for a typo'd platform
 name would publish X content to LinkedIn, unrecoverably and silently.
+
+*Verification anchor (10.4): 2026-12-30, branch `l1-linkedin-key-env`;
+`resolve_scheduled` and `_flat_key` in `profile_manager.py`,
+`tests/test_linkedin_key_env.py`, `tests/test_scheduled_resolver.py`.*
 
 ### 10.5 Multi-account Buffer caching
 
@@ -1325,7 +1343,7 @@ channel it is. The fields are:
 | `text_limit` | none | 280 chars, a URL counts 23 | 500 chars, a URL counts its length | `validate_row` (length, and refusing topic-only rows), `schedule_pass`'s send-time check, both through `text_limit_problem` |
 | `identity_check` | `ungated` (the browser checks the account at comment time) | `buffer_handle` | `buffer_handle` | `verify_identity`, `schedule_pass`'s production gate and identity guard, the dashboard's account header, settings view and schedule job |
 | `config_layout` | `flat` | `overlay` | `overlay` | `resolve_scheduled`, the settings view and save |
-| `key_env` | fixed `BUFFER_API_KEY` | each profile's overlay names it | each profile's overlay names it | `resolve_scheduled`, the settings view and save |
+| `key_env` | `BUFFER_API_KEY`, unless the profile's flat `buffer_api_key_env` names another (DEC-118) | each profile's overlay names it | each profile's overlay names it | `resolve_scheduled`, the settings view and save |
 | `state_path` | `legacy` | `platform_dir` | `platform_dir` | `PipelineState` |
 | `reconcile_statuses` | `sent` | `sent`, `error` | `sent`, `error` | `reconcile_published` |
 | `extra_columns` | none | none | `title` (required, 100), `alt_text` (500), `board` (required) | `row_key`, `unknown_columns`, `validate_row`, the dashboard form route |
