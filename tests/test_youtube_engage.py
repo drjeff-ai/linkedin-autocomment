@@ -1004,7 +1004,7 @@ def store_token_scopes(scopes):
 def comment_refusal():
     return ("the topfive YouTube token cannot use comments (missing youtube.force-ssl). "
             "Re-run: .venv\\Scripts\\python.exe tools\\youtube_auth.py --profile topfive "
-            "--client-secrets <path>")
+            "--from-video-publisher --consent (or --client-secrets <path>)")
 
 
 @pytest.mark.parametrize("scopes", [OLD_SCOPES, None, "not a list", []],

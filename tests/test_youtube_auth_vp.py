@@ -381,8 +381,143 @@ def test_the_two_sources_are_mutually_exclusive_and_one_is_required(argv, capsys
 def test_the_flag_selects_the_video_publisher_route(monkeypatch):
     seen = []
     monkeypatch.setattr(youtube_auth, "run_from_video_publisher",
-                        lambda p: seen.append(("vp", p)) or 0)
+                        lambda p, consent: seen.append(("vp", p, consent)) or 0)
     monkeypatch.setattr(youtube_auth, "run", lambda p, s: seen.append(("file", p, s)) or 0)
     assert youtube_auth.main(["--profile", PROFILE, "--from-video-publisher"]) == 0
     assert youtube_auth.main(["--profile", PROFILE, "--client-secrets", "c.json"]) == 0
-    assert seen == [("vp", PROFILE), ("file", PROFILE, "c.json")]
+    assert youtube_auth.main(["--profile", PROFILE, "--from-video-publisher",
+                              "--consent"]) == 0
+    assert seen == [("vp", PROFILE, False), ("file", PROFILE, "c.json"),
+                    ("vp", PROFILE, True)]
+
+
+# ── --consent (D-062 Y3-A): skip the refresh, ask for every scope ──────────
+
+def run_consent(env, api):
+    return youtube_auth.run_from_video_publisher(PROFILE, api=api, consent=True,
+                                                 out=env["lines"].append)
+
+
+def test_consent_never_refreshes_and_stores_the_consented_token(env):
+    api = FakeApi()
+    assert run_consent(env, api) == 0
+    assert api.calls == ["consent", "build", "channels.list"]
+    assert "refresh" not in api.calls and "creds" not in api.calls
+    assert api.consent_args == (CLIENT_ID, SECRET)
+    token = stored()
+    assert token["refresh_token"] == CONSENT_REFRESH
+    assert token["scopes"] == youtube_api.SCOPES
+    assert youtube_api.SCOPE_COMMENTS in token["scopes"]
+    assert not any("NOTE" in x for x in env["lines"])
+    assert ledger(env) == [
+        "oauth2 installed-app consent (benchwarmer, video-publisher client)",
+        "channels.list mine (auth channel check, 1 unit)"]
+
+
+def test_consent_even_when_the_refresh_would_work_does_not_refresh(env):
+    # A working refresh token is exactly the case --consent exists for.
+    api = FakeApi(refresh_fails=False, reported_scopes=youtube_api.LEGACY_SCOPES)
+    assert run_consent(env, api) == 0
+    assert api.calls == ["consent", "build", "channels.list"]
+
+
+def test_consent_requests_the_full_scope_list_with_force_ssl(env, monkeypatch):
+    """Down to the Google flow: the real ``run_consent_with_client`` is what
+    ``--consent`` calls, and it hands the flow ``SCOPES``."""
+    import google_auth_oauthlib.flow as gflow
+    seen = {}
+
+    class Flow:
+        @classmethod
+        def from_client_config(cls, config, scopes):
+            seen["scopes"] = scopes
+            return cls()
+
+        def run_local_server(self, **kw):
+            return ConsentCreds()
+    monkeypatch.setattr(gflow, "InstalledAppFlow", Flow)
+    api = FakeApi()
+    monkeypatch.setattr(api, "run_consent_with_client",
+                        youtube_api.run_consent_with_client)
+    assert run_consent(env, api) == 0
+    assert seen["scopes"] == youtube_api.SCOPES
+    assert youtube_api.SCOPE_COMMENTS in seen["scopes"]
+    assert api.calls == ["build", "channels.list"]
+
+
+def test_consent_giving_another_channel_stores_nothing(env):
+    api = FakeApi(consent_channel="UC_wrong_account")
+    assert run_consent(env, api) == yt.EXIT_REFUSED
+    assert "UC_wrong_account" in env["lines"][-1]
+    assert env["lines"][-1].startswith("REFUSED:")
+    assert not os.path.exists(yt.token_path(PROFILE))
+    assert "refresh" not in api.calls
+
+
+def test_consent_that_fails_stores_nothing_and_is_an_error(env, monkeypatch):
+    def boom(cid, sec):
+        raise youtube_api.YouTubeApiError("consent failed")
+    api = FakeApi()
+    monkeypatch.setattr(api, "run_consent_with_client", boom)
+    assert run_consent(env, api) == yt.EXIT_ERROR
+    assert env["lines"][-1].startswith("FAILED:")
+    assert not os.path.exists(yt.token_path(PROFILE))
+
+
+def test_consent_without_force_ssl_granted_still_stores_and_notes(env, monkeypatch):
+    class Partial(ConsentCreds):
+        granted_scopes = list(youtube_api.LEGACY_SCOPES)
+    api = FakeApi()
+    monkeypatch.setattr(api, "run_consent_with_client", lambda cid, sec: Partial())
+    assert run_consent(env, api) == 0
+    assert stored()["scopes"] == youtube_api.LEGACY_SCOPES
+    assert any("NOTE: Google did not grant youtube.force-ssl" in x for x in env["lines"])
+
+
+def test_consent_is_refused_before_google_on_a_config_problem(env):
+    write_accounts(env, {"aws-yt": account(brand="aws")})
+    api = FakeApi()
+    assert run_consent(env, api) == yt.EXIT_REFUSED
+    assert api.calls == [] and ledger(env) == []
+
+
+def test_consent_with_client_secrets_is_an_argparse_error(monkeypatch, capsys):
+    monkeypatch.setattr(youtube_auth, "run",
+                        lambda *a: pytest.fail("ran despite the bad flags"))
+    with pytest.raises(SystemExit) as exc:
+        youtube_auth.main(["--profile", PROFILE, "--client-secrets", "c.json",
+                           "--consent"])
+    assert exc.value.code == 2
+    assert "--consent goes with --from-video-publisher only" in capsys.readouterr().err
+
+
+def test_without_consent_the_route_still_refreshes_first(env):
+    api = FakeApi(reported_scopes=youtube_api.LEGACY_SCOPES)
+    assert run(env, api) == 0
+    assert api.calls[:2] == ["creds", "refresh"] and "consent" not in api.calls
+
+
+# ── the re-run messages name the video-publisher route (R17 BACKLOG) ───────
+
+def test_token_problem_names_from_video_publisher_for_a_vp_brand(env):
+    problem = yt.token_problem(PROFILE)
+    assert problem.startswith("no OAuth token at")
+    assert ("--profile benchwarmer --from-video-publisher (or --client-secrets "
+            "<path>)") in problem
+
+
+def test_token_problem_without_a_youtube_overlay_names_the_file(env, monkeypatch):
+    monkeypatch.setattr(yt.pm, "get_profile_config", lambda p=None: {})
+    problem = yt.token_problem(PROFILE)
+    assert problem.endswith("--profile benchwarmer --client-secrets <path>")
+    assert "--from-video-publisher" not in problem
+
+
+def test_the_comment_refusal_names_the_consent_rerun_for_a_vp_brand(env):
+    yt.save_token(PROFILE, {"client_id": CLIENT_ID, "client_secret": SECRET,
+                            "refresh_token": REFRESH, "channel_id": CHANNEL,
+                            "scopes": list(youtube_api.LEGACY_SCOPES)})
+    problem = yt.comment_scope_problem(PROFILE)
+    assert ("--profile benchwarmer --from-video-publisher --consent (or "
+            "--client-secrets <path>)") in problem
+    assert leaked(problem) == []
