@@ -126,7 +126,8 @@ def test_an_unknown_register_or_variant_raises_and_never_falls_back(platform, va
 
 
 def test_register_names():
-    assert pp.register_names("youtube") == ("default", NAME)
+    assert pp.register_names("youtube") == ("default", "benchwarmer", "blockchainotter",
+                                            NAME)
     assert pp.register_names("linkedin") == ("default",)
 
 
@@ -153,6 +154,7 @@ def test_the_register_is_read_from_config(env):
 def test_an_unknown_register_is_refused_at_config_load(env, bad):
     set_register(env, bad)
     with pytest.raises(ye.EngageRefused, match="register is .*known registers: default, "
+                                               "benchwarmer, blockchainotter, "
                                                "teratomahouse"):
         ye.engage_config(PROFILE)
 
