@@ -2556,6 +2556,26 @@ in the profile's register. `register_for(rec, cfg)` gives the no-promotion
 validator the same register's banned openers, at draft, approve and engage.
 The fixture copy is `tests/fixtures/engagement/youtube-register-teratomahouse.md`.
 
+**Blockchain Otter and The Benchwarmer Genius (Y3-B, D-062, DEC-121).** Two
+more named registers, `"blockchainotter"` and `"benchwarmer"`, from
+`content/engagement/youtube-register-blockchainotter.md` and
+`youtube-register-benchwarmer.md`, verbatim, each with its seven-field reply
+variant; fixture copies sit beside Teratoma's and
+`tests/test_youtube_register_vp_brands.py` compares every field. Otter's text
+forbids financial advice, prices not in the input, naming a coin, exchange or
+wallet, and any contact or help offer; Benchwarmer's forbids betting words and
+reasons for missed games. Both profiles' `engagement` blocks were written with
+the name and handle a live `channels.list part=snippet mine=true` returned
+(Blockchain Otter `@blockchainotter`, The Benchwarmer Genius
+`@thebenchwarmergenius`), `auto_run: true`, an empty `watch_list` that grows by
+R10's rules from 12 `discover_queries` each, `watch_target: 150`.
+Quota: Otter's token is from project-a, so it shares `quota_group: project-a`
+with topfive; Benchwarmer is alone in `project-c` (video-publisher's
+`squareone` brand uses the same Google project but is not a profile here).
+`automations_enabled` stays false on both; it does not gate this path. Both
+tokens lack force-ssl until `youtube_auth.py --from-video-publisher --consent`
+is run, so find refuses its reply scan and draft refuses before any call.
+
 **Config.** `scheduled_posting.platforms.youtube.engagement`:
 `channel_name`, `channel_handle` (the validator's own-channel check; both
 missing is itself a refusal), `watch_list`, a list of `{channel_id, title,
@@ -2695,6 +2715,15 @@ unchanged, still pins Top Five's register and LinkedIn and X.
 `tests/test_youtube_api.py` covers `my_channel_snippet`. Live, teratomahouse:
 `channels.list part=snippet mine=true` answered `UCB-uYMWucCp50Uq0dvuOOGA`,
 "Teratoma House", `@teratomahouse`; 6 of 14 candidates resolved and were added.*
+
+*Verification anchor (11, Y3-B): 2026-12-31, branch
+`y3b-otter-benchwarmer-comments`; `tests/test_youtube_register_vp_brands.py`
+compares every length, register and reply field of both registers with the
+fixture copies, spot-checks raw text (a one-word mutation of Benchwarmer's
+`extra_rules` turned 2 tests red), and drives config, validator, generator and
+prompt in each register. Live: `channels.list part=snippet mine=true` answered
+`UCEEIiYsQOlglxwQ6yHezBgg` "Blockchain Otter" `@blockchainotter` and
+`UCFwZMmJ1GQdiizTBf4VPpBw` "The Benchwarmer Genius" `@thebenchwarmergenius`.*
 
 *Verification anchor (11, R10): 2026-12-06, branch `r10-youtube-watch-growth`;
 `tests/test_youtube_growth.py` covers the tier boundaries (4,999, 5,000,
