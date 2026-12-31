@@ -45,6 +45,10 @@ and the channel's publisher lock; none is run by any task or drain:
                       folder (local; intake also does this)
     youtube-replan    --profile P [--dry-run]   put future videos in series
                       order over the dates they hold (R11, DEC-091)
+    youtube-retime    --profile P [--through YYYY-MM-DD] [--dry-run]
+                      after a publish_time change, move each future video to
+                      the new time on the same day (T1, DEC-125); a video
+                      whose new time is past or under 2 hours away is HELD
     youtube-move      --profile P --item ID (--extra | --bump)
                       [--date YYYY-MM-DD|next] [--dry-run]
                       put a topical video out: an extra at the day's extra_time,
@@ -370,7 +374,7 @@ def main():
         "books", "add-book", "recheck-holds", "release-hold", "hold", "holds",
         "youtube-intake", "youtube-schedule", "youtube-status", "youtube-import",
         "youtube-cutover", "youtube-thumbnails", "youtube-discover", "youtube-watch",
-        "youtube-series", "youtube-replan", "youtube-links", "youtube-playlists",
+        "youtube-series", "youtube-replan", "youtube-retime", "youtube-links", "youtube-playlists",
         "youtube-move", "youtube-hold", "youtube-unhold", "youtube-retire",
         "youtube-title", "youtube-apply-plan", "youtube-footer",
         "youtube-grow", "youtube-find",
@@ -448,6 +452,8 @@ def main():
     ap.add_argument("--date", default="next", metavar="YYYY-MM-DD|next",
                     help="youtube-move: the day (default next: the earliest day whose "
                          "slot is 2 hours away)")
+    ap.add_argument("--through", default=None, metavar="YYYY-MM-DD",
+                    help="youtube-retime: only videos dated on or before this day")
     ap.add_argument("--label", default=None, metavar="TEXT",
                     help="youtube-hold: what the held day is for")
     ap.add_argument("--plan", default=None, metavar="F.json",
@@ -548,6 +554,13 @@ def main():
             code, _s = {"replan": ys.replan, "links": ys.fill_links,
                         "playlists": ys.sync_playlists}[name](
                 args.profile, dry_run=args.dry_run, out=out)
+        elif name == "retime":
+            try:
+                through = ys.parse_through(args.through)
+            except ValueError as exc:
+                ap.error(str(exc))
+            code, _s = ys.retime(args.profile, dry_run=args.dry_run, through=through,
+                                 out=out)
         elif name == "series":
             code, _s = yt.backfill(args.profile, dry_run=args.dry_run, out=out)
         elif name == "status":

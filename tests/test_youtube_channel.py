@@ -1300,3 +1300,33 @@ def test_an_engage_quota_check_ignores_the_reserve(env):
     ledger = yt.load_quota(PROFILE)
     assert yt.quota_refusal(ledger, "2026-11-22", cfg.comment_units, cfg.daily_limit) is None
     assert yt.reserve_refusal(ledger, "2026-11-22", cfg) is not None
+
+
+# ── same-day placement at an early publish_time (T1, D-063) ─────────────────
+# Top Five publishes at 05:30 and its upload task runs at 06:00 (DEC-125).
+
+def test_at_0530_a_run_after_the_slot_dates_from_tomorrow(env):
+    env["cfg"]["scheduled_posting"]["platforms"]["youtube"]["publish_time"] = "05:30"
+    yt.intake(PROFILE, now=NOW, out=env["out"])
+    six = datetime(2026, 11, 22, 14, 0, tzinfo=UTC)        # 06:00 PT
+    early = datetime(2026, 11, 22, 13, 14, tzinfo=UTC)     # 05:14 PT
+    assert yt.assign_dates(state(env), _cfg(env), six)[0][1] == "2026-11-23T13:30:00Z"
+    assert yt.assign_dates(state(env), _cfg(env), early)[0][1] == "2026-11-22T13:30:00Z"
+
+
+def test_at_0530_an_item_dated_today_is_skipped_never_uploaded_with_a_past_time(env):
+    env["cfg"]["scheduled_posting"]["platforms"]["youtube"]["publish_time"] = "05:30"
+    ready(env)
+    six = datetime(2026, 11, 22, 14, 0, tzinfo=UTC)        # 06:00 PT
+    st = state(env)
+    st["items"]["C-001-where-did-my-rule-go"]["publish_at"] = "2026-11-22T13:30:00Z"
+    yt.save_state(PROFILE, st)
+    api = FakeApi()
+    code, s = yt.schedule(PROFILE, max_uploads=2, now=six, api=api, out=env["out"])
+    assert code == 0
+    assert [i for i, _r in s["skipped"]] == ["C-001-where-did-my-rule-go"]
+    published = [b["status"]["publishAt"] for _m, b in api.uploads]
+    assert published and all(yt.parse_instant(p) > six for p in published)
+    assert published[0] == "2026-11-23T13:30:00Z"
+    rec = state(env)["items"]["C-001-where-did-my-rule-go"]
+    assert rec["status"] == yt.QUEUED and rec["publish_at"] == "2026-11-22T13:30:00Z"
