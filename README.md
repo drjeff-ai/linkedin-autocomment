@@ -378,6 +378,12 @@ for the counts.** Files on disk are derived output, never state.
   3-hour check. `youtube-playlists [--dry-run]` keeps one public playlist per
   series. Pinned comments arrive in Review once a video is public; you pin them
   in Studio, from the panel's "Do in YouTube Studio" box.
+- Publish times (T1, docs/ARCHITECTURE.md §10.13). After changing a profile's
+  `publish_time`, `youtube-retime --profile P [--through YYYY-MM-DD]
+  [--dry-run]` moves each future video to the new time on the same day (50
+  units per uploaded video). A video whose new time is past or under 2 hours
+  away keeps its time and is printed `HELD`. `--through` re-times only the
+  days up to that date, for when quota is short.
 - Topical videos (R12, docs/ARCHITECTURE.md §10.13). To put one out ahead of
   the queue, drop its folder in Drive, then press "Move…" on it in the
   dashboard (Extra or Bump, Next or a date; Preview, then Confirm), or add a

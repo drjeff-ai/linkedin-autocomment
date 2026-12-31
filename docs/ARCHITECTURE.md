@@ -2162,6 +2162,37 @@ processes charging one group ledger).*
 *Verification anchor (10.13, R17): 2026-12-19, branch `r17-benchwarmer`;
 `tests/test_youtube_auth_vp.py` (Google mocked, network refused).*
 
+*Publish times and re-time (T1, D-063, DEC-125).* Each brand has its own
+`publish_time`, stored as Pacific with `tz` America/Los_Angeles: topfive 05:30,
+blockchainotter 08:45, benchwarmer 14:15, teratomahouse 17:30. A new
+`publish_time` only changes where `slot_time` puts a day's slots; nothing
+already dated follows it, and `youtube-replan` does not help, because
+`plan_replan` deals the existing instants out again (reorder, never re-time).
+`youtube-retime --profile P [--through YYYY-MM-DD] [--dry-run]`
+(`youtube_series.retime`) moves each item with a future `publish_at` to
+`slot_time(its local date, cfg, its slot index)`, the index being its place
+among that day's dated items by time, through `apply_moves` (lock, move batch,
+quota charged before each call, ledger, one `videos.update` per uploaded item,
+state only otherwise; the comment reserve is kept). The date and the order
+never change: an item past `per_day`, or any item on a day whose order would
+change because a sibling keeps its time, is held. An item is also held when
+its new time is past or under 2 hours away, or it publishes within 2 hours,
+so a held item never refuses the batch; each prints `HELD: <item> keeps <old
+time> (<reason>)`. `--through` limits it to items dated on or before that local
+day, for when quota is short. A stopped retime batch (reason `retime`) is
+finished by running `youtube-retime` again; `youtube-replan` refuses it,
+because it plans from the batch's old dates and would undo the moves made.
+Same-day placement at an early time (topfive 05:30, upload task 06:00):
+`assign_dates` takes a slot only when it is 15 minutes ahead, so a run after
+the slot dates from the next free day; an item already dated to a slot that has
+passed is skipped by `publish_at_refusal` (`SKIP ... left queued, re-date it by
+hand`) and never uploaded with a past `publishAt`.
+*Verification anchor (10.13, T1): 2026-12-31, branch `t1-publish-time`;
+`tests/test_youtube_retime.py` (Google mocked, network refused); reverting
+`youtube_series.py` turns 21 of its 22 tests red (the one left is the test that
+replan alone does not re-time); `tests/test_youtube_channel.py` `-k 0530`
+(disabling the 15-minute check in `publish_at_refusal` turns 1 red).*
+
 ### 10.14 Instagram through Buffer (I1, D-030, DEC-071, DEC-072)
 
 Instagram posts (images and Reels) are a Buffer channel, `channels.INSTAGRAM`,

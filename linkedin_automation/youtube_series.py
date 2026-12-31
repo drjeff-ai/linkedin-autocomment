@@ -53,6 +53,9 @@ UPDATE_UNITS = 50       # videos.update
 INSERT_UNITS = 50       # playlists.insert, playlistItems.insert
 LIST_UNITS = 1          # videos.list, playlists.list, playlistItems.list
 READ_BATCH = 50         # ids per videos.list
+#: The move reason youtube-retime writes (T1, D-063); its batch is finished by
+#: youtube-retime, never youtube-replan.
+RETIME_REASON = "retime"
 
 #: Every status field ``videos.update`` writes. The rest are read-only.
 WRITABLE_STATUS = ("privacyStatus", "publishAt", "license", "embeddable",
@@ -425,6 +428,11 @@ def replan(profile, dry_run=False, now=None, api=None, out=print):
 
     def body(cfg, summary, tag, refuse):
         state = yt.load_state(profile)
+        if (state.get("move_batch") or {}).get("reason") == RETIME_REASON:
+            # plan_replan plans from a batch's old dates, which would undo
+            # the re-times already made (D-063).
+            return refuse(yt.EXIT_REFUSED, "an earlier youtube-retime batch stopped "
+                          "part way; run youtube-retime to finish it")
         plan = plan_replan(state, cfg, now)
         session = _Session(profile, cfg, api, now)
         if state.get("move_batch"):
@@ -443,6 +451,160 @@ def replan(profile, dry_run=False, now=None, api=None, out=print):
         return (yt.EXIT_ERROR if result["stopped"] else yt.EXIT_OK), summary
 
     return yt._run(profile, "replan", dry_run, out, body)
+
+
+# ── retime (T1, D-063, DEC-125) ─────────────────────────────────────────────
+#
+# A new ``publish_time`` changes where :func:`youtube_channel.slot_time` puts a
+# day's slots, but nothing already dated follows it: :func:`plan_replan` deals
+# the existing instants out again (it reorders, never re-times). ``retime``
+# moves each future item to its day's slot at the configured time, same local
+# date, same order, through :func:`apply_moves`.
+
+def _pt_utc(iso, cfg):
+    """``Thu 2027-01-01 05:30 PST (13:30Z)``: the profile's zone, then UTC."""
+    when = yt.parse_instant(iso)
+    return "%s (%sZ)" % (_label(iso, cfg), when.strftime("%H:%M"))
+
+
+def _retime_hold(rec, old, new, now):
+    """Why ``rec`` (from ``old`` to ``new``) cannot be re-timed now, or None.
+    The same refusals :func:`check_moves` makes, so a held item never refuses
+    the batch."""
+    if rec.get("status") == yt.ATTEMPTING:
+        return "its upload is not resolved"
+    if rec.get("status") == yt.RETIRED:
+        return "retired; it never moves"
+    if yt.display_state(rec, now) == "live":
+        return "public"
+    if new <= now:
+        return "the new time %s is past" % yt.utc_z(new)
+    if new - now < LOCK_AHEAD:
+        return "the new time %s is under 2 hours away" % yt.utc_z(new)
+    if old - now < LOCK_AHEAD:
+        return "it publishes within 2 hours"
+    return None
+
+
+def plan_retime(state, cfg, now, through=None):
+    """``(moves, held, later)`` for putting every item with a future
+    ``publish_at`` at ``slot_time(its local date, cfg, its slot index)``.
+
+    An item's slot index is its place among that day's dated items, by time.
+    ``moves`` is ``[(item_id, old_iso, new_iso)]``; ``held`` is ``[(item_id,
+    old_iso, reason)]`` for an item that keeps its time; ``later`` counts the
+    items dated after ``through`` (a local date), left alone."""
+    by_day = {}
+    for item_id, rec in state["items"].items():
+        when = yt.parse_instant(rec.get("publish_at"))
+        if when is not None:
+            by_day.setdefault(when.astimezone(cfg.tz).date(), []).append((when, item_id))
+    moves, held, later = [], [], 0
+    for day in sorted(by_day):
+        if not any(w > now for w, _i in by_day[day]):
+            continue
+        if through is not None and day > through:
+            later += sum(1 for w, _i in by_day[day] if w > now)
+            continue
+        ranked = sorted(by_day[day])
+        day_moves, day_held = [], []
+        for index, (old, item_id) in enumerate(ranked):
+            if old <= now:
+                continue
+            rec = state["items"][item_id]
+            if index >= cfg.per_day:
+                day_held.append((item_id, rec["publish_at"],
+                                 "video %d of its day; per_day is %d"
+                                 % (index + 1, cfg.per_day)))
+                continue
+            new = _utc(yt.slot_time(day, cfg, index))
+            if new == old:
+                continue
+            reason = _retime_hold(rec, old, new, now)
+            if reason:
+                day_held.append((item_id, rec["publish_at"], reason))
+            else:
+                day_moves.append((item_id, rec["publish_at"], yt.utc_z(new)))
+        # Never change the day's order: with a sibling held at its old time,
+        # a moved item could pass it. Then the whole day keeps its times.
+        final = {i: yt.parse_instant(n) for i, _o, n in day_moves}
+        after = [i for _w, i in sorted((final.get(i, w), i) for w, i in ranked)]
+        if after != [i for _w, i in ranked]:
+            day_held += [(i, o, "another video that day keeps its time; order kept")
+                         for i, o, _n in day_moves]
+            day_moves = []
+        moves += day_moves
+        held += day_held
+    return moves, held, later
+
+
+def parse_through(value):
+    """``--through``: None, a date, or ``YYYY-MM-DD`` as a date. Raises
+    ``ValueError`` for anything else."""
+    if value is None or (hasattr(value, "year") and not isinstance(value, datetime)):
+        return value
+    try:
+        return datetime.strptime(str(value), "%Y-%m-%d").date()
+    except ValueError:
+        raise ValueError("--through must be YYYY-MM-DD, got %r" % (value,))
+
+
+def retime(profile, dry_run=False, through=None, now=None, api=None, out=print):
+    """``youtube-retime``: move each future item to its day's slot at the
+    profile's ``publish_time`` (DEC-125), same date and order, through
+    :func:`apply_moves` (lock, move batch, quota charged before each call,
+    ledger, one ``videos.update`` per uploaded item, state only otherwise).
+    ``through`` (a date or ``YYYY-MM-DD``) limits it to items dated on or
+    before that local day. The comment reserve stays unspent."""
+    now = now or datetime.now(timezone.utc)
+    api = api or youtube_api
+    through = parse_through(through)
+
+    def body(cfg, summary, tag, refuse):
+        state = yt.load_state(profile)
+        moves, held, later = plan_retime(state, cfg, now, through)
+        n_up = sum(1 for i, _o, _n in moves if state["items"][i].get("video_id"))
+        units = move_units(n_up)
+        summary.update(moves=[list(m) for m in moves], held=[list(h) for h in held],
+                       later=later, units=units, moved=[], stopped=None)
+        for item_id, old, new in moves:
+            out("  %s: %s  %s -> %s%s" % (
+                "WOULD RETIME" if dry_run else "RETIME", item_id, _pt_utc(old, cfg),
+                _pt_utc(new, cfg), "" if state["items"][item_id].get("video_id")
+                else " (not uploaded: state only)"))
+        for item_id, old, reason in held:
+            out("  HELD: %s keeps %s (%s)" % (item_id, _pt_utc(old, cfg), reason))
+        if later:
+            out("  %d item(s) dated after %s left for a later run (--through)"
+                % (later, through.isoformat()))
+        if not moves:
+            out("%s: nothing to re-time; %d held, 0 quota units" % (tag, len(held)))
+            return yt.EXIT_OK, summary
+        session = _Session(profile, cfg, api, now)
+        # A stopped retime batch is finished by planning again from the
+        # current state (its moved items are already at their new time); any
+        # other unfinished batch refuses in apply_moves.
+        pending = state.get("move_batch") or {}
+        try:
+            result = apply_moves(profile, cfg, state, [(i, n) for i, _o, n in moves],
+                                 session, now, out, dry_run=dry_run, reason=RETIME_REASON,
+                                 replace_batch=pending.get("reason") == RETIME_REASON)
+        except OverBudget as exc:
+            raise OverBudget("%s; --through YYYY-MM-DD re-times fewer days" % exc)
+        summary.update(units=result["units"], moved=result["moved"],
+                       stopped=result["stopped"])
+        if not dry_run:
+            for item_id, old, new in moves:
+                if item_id in result["moved"]:
+                    out("  moved: %s  %s -> %s" % (item_id, _pt_utc(old, cfg),
+                                                   _pt_utc(new, cfg)))
+        out("%s: %s %d of %d, %d held, %d quota units%s" % (
+            tag, "would move" if dry_run else "moved",
+            len(moves) if dry_run else len(result["moved"]), len(moves), len(held),
+            result["units"], ", stopped" if result["stopped"] else ""))
+        return (yt.EXIT_ERROR if result["stopped"] else yt.EXIT_OK), summary
+
+    return yt._run(profile, "retime", dry_run, out, body)
 
 
 # ── links ───────────────────────────────────────────────────────────────────
