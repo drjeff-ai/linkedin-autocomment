@@ -1665,6 +1665,16 @@ and the force-ssl NOTE. On the refresh route the stored scopes are what Google
 reported for the refresh, else `LEGACY_SCOPES`, so the NOTE prints unless
 Google says the token holds force-ssl.
 
+**Consent re-auth for a video-publisher brand (D-062 Y3-A).** A refresh
+cannot add a scope, so `--from-video-publisher` alone never yields
+force-ssl. `--consent` (an argparse error without `--from-video-publisher`)
+skips the refresh and runs `run_consent_with_client` with the brand's client
+and the full `SCOPES`; the channel check, wrong-channel refusal, store and
+NOTE are the shared path. `token_problem` and `comment_scope_problem` name
+`--from-video-publisher` (with `--consent` for the comment refusal) when the
+profile's overlay loads, `--client-secrets <path>` as the alternative, and
+the file route only when the overlay does not load.
+
 **Missing root (R7).** `intake` and `schedule` refuse before any Google call when `content_root` is not a folder: `content_root <path> is not available. Is Google Drive for desktop running and signed in?` The publishing view shows that line as its intake note.
 
 **Engage reserve (R9, DEC-088).** `schedule` (and its dry run) stops before an upload when today's used units plus `upload_units` plus `thumbnail_units` would exceed `daily_limit - engage_reserve`: `quota: N of L used; next upload would leave under the R kept for comments; stopping`. `0` disables it. Comment, find, draft and discovery checks (`quota_refusal` in `youtube_engage`) ignore it. The publishing view's `uploads_left` counts against `daily_limit - engage_reserve`.

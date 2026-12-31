@@ -1502,10 +1502,26 @@ def write_marker(path, brands):
 
 # ── token ───────────────────────────────────────────────────────────────────
 
+def _auth_source_args(profile):
+    """The ``youtube_auth.py`` source to name in a re-run message. A profile
+    whose YouTube overlay loads names a ``vp_brand`` (it is required), so its
+    client can come from video-publisher; the client secrets file stays the
+    alternative. A profile whose overlay does not load names the file only."""
+    try:
+        youtube_config(profile)
+    except (YouTubeRefused, OSError, ValueError):
+        return None
+    return "--from-video-publisher"
+
+
 def token_problem(profile):
     """Why the stored token cannot be used, or None. Reads the file only."""
     path = token_path(profile)
     if not os.path.exists(path):
+        source = _auth_source_args(profile)
+        if source:
+            return ("no OAuth token at %s. Run tools/youtube_auth.py --profile %s "
+                    "%s (or --client-secrets <path>)" % (path, profile, source))
         return ("no OAuth token at %s. Run tools/youtube_auth.py --profile %s "
                 "--client-secrets <path>" % (path, profile))
     try:
@@ -1528,6 +1544,11 @@ def comment_scope_problem(profile):
         return None
     if youtube_api.has_comment_scope(read_json(token_path(profile), {})):
         return None
+    source = _auth_source_args(profile)
+    if source:
+        return ("the %s YouTube token cannot use comments (missing youtube.force-ssl). "
+                "Re-run: .venv\\Scripts\\python.exe tools\\youtube_auth.py --profile %s "
+                "%s --consent (or --client-secrets <path>)" % (profile, profile, source))
     return ("the %s YouTube token cannot use comments (missing youtube.force-ssl). "
             "Re-run: .venv\\Scripts\\python.exe tools\\youtube_auth.py --profile %s "
             "--client-secrets <path>" % (profile, profile))

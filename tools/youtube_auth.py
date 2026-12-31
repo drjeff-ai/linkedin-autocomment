@@ -28,6 +28,16 @@ client, built in memory. No client secrets file is written.
     .venv\\Scripts\\python.exe tools\\youtube_auth.py --profile benchwarmer \\
         --from-video-publisher
 
+A refresh can never add a scope, so a video-publisher token stays without
+youtube.force-ssl. ``--consent`` (D-062 Y3-A, only with
+``--from-video-publisher``) skips the refresh and goes straight to the
+browser consent with the brand's client, built in memory, asking for the full
+scope list. Everything after the consent is the same: the channel check, the
+refusal of any other channel, the store and the force-ssl NOTE.
+
+    .venv\\Scripts\\python.exe tools\\youtube_auth.py --profile benchwarmer \\
+        --from-video-publisher --consent
+
 Exit codes: 0 stored, 2 refused (config, wrong channel, no refresh token),
 1 a Google call failed.
 """
@@ -67,13 +77,15 @@ def run(profile, client_secrets, api=youtube_api, out=print, now=None):
     return _verify_and_store(profile, cfg, creds, api, out, now)
 
 
-def run_from_video_publisher(profile, api=youtube_api, out=print, now=None):
+def run_from_video_publisher(profile, api=youtube_api, out=print, now=None,
+                             consent=False):
     """Take the brand's stored client and refresh token from video-publisher,
     verify the channel, store the token (DEC-103(2)). Returns an exit code.
 
     A refused refresh falls back to the browser consent with the same client,
-    built in memory. Nothing secret is printed or written anywhere but the
-    token file."""
+    built in memory. With ``consent`` the refresh is skipped and the consent
+    runs first, which is the only way to add youtube.force-ssl (D-062 Y3-A).
+    Nothing secret is printed or written anywhere but the token file."""
     now = now or datetime.now(timezone.utc)
     try:
         cfg = yt.youtube_config(profile)
@@ -82,6 +94,14 @@ def run_from_video_publisher(profile, api=youtube_api, out=print, now=None):
         out("REFUSED: %s" % exc)
         return yt.EXIT_REFUSED
     out("Using video-publisher account %s (channel %s)." % (account_id, cfg.channel_id))
+    if consent:
+        out("Opening the Google consent page (--consent). Sign in as the owner "
+            "of channel %s and allow every permission, comments included."
+            % cfg.channel_id)
+        creds = _consent_with_vp_client(profile, vp, api, out, now)
+        if creds is None:
+            return yt.EXIT_ERROR
+        return _verify_and_store(profile, cfg, creds, api, out, now)
     try:
         # Built with the scopes video-publisher refreshes this token with
         # (upload + youtube). Asking for a scope it was never granted would
@@ -95,14 +115,23 @@ def run_from_video_publisher(profile, api=youtube_api, out=print, now=None):
         out("The stored refresh token was refused (%s). Opening the Google "
             "consent page. Sign in as the owner of channel %s."
             % (exc, cfg.channel_id))
-        try:
-            yt.log_paid_call("oauth2 installed-app consent (%s, video-publisher client)"
-                             % profile, now=now)
-            creds = api.run_consent_with_client(vp["client_id"], vp["client_secret"])
-        except youtube_api.YouTubeApiError as exc2:
-            out("FAILED: %s; nothing was stored" % exc2)
+        creds = _consent_with_vp_client(profile, vp, api, out, now)
+        if creds is None:
             return yt.EXIT_ERROR
     return _verify_and_store(profile, cfg, creds, api, out, now)
+
+
+def _consent_with_vp_client(profile, vp, api, out, now):
+    """The browser consent with video-publisher's client held in memory,
+    asking for ``youtube_api.SCOPES``. The credentials, or None after saying
+    why it failed."""
+    try:
+        yt.log_paid_call("oauth2 installed-app consent (%s, video-publisher client)"
+                         % profile, now=now)
+        return api.run_consent_with_client(vp["client_id"], vp["client_secret"])
+    except youtube_api.YouTubeApiError as exc:
+        out("FAILED: %s; nothing was stored" % exc)
+        return None
 
 
 def _verify_and_store(profile, cfg, creds, api, out, now):
@@ -155,9 +184,16 @@ def main(argv=None):
     source.add_argument("--from-video-publisher", action="store_true",
                         help="use the brand's client and refresh token from "
                              "video-publisher's config/accounts.yaml")
+    ap.add_argument("--consent", action="store_true",
+                    help="with --from-video-publisher only: skip the refresh "
+                         "and run the browser consent, to add the comments "
+                         "permission (youtube.force-ssl)")
     args = ap.parse_args(argv)
+    if args.consent and not args.from_video_publisher:
+        ap.error("--consent goes with --from-video-publisher only "
+                 "(--client-secrets always runs the consent)")
     if args.from_video_publisher:
-        return run_from_video_publisher(args.profile)
+        return run_from_video_publisher(args.profile, consent=args.consent)
     return run(args.profile, args.client_secrets)
 
 
