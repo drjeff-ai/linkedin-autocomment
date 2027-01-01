@@ -1916,7 +1916,8 @@ panel's "Fix order"): the future items more than 2 hours out, sorted into plan
 order over the same slots. Only the changed ones move.
 **Links** (`youtube-links`, also run by the `youtube-schedule` command after
 uploading). `[LINK FULL VIDEO]`, `[LINK PART N]` and `[LINK NEXT PART]` become
-`https://youtu.be/<id>` once the target has a video id. An uploaded item gets one
+`https://youtu.be/<id>` once the target has a video id and is public by the
+time the linking item is (D-064 L2, below). An uploaded item gets one
 `videos.update part=snippet` with title, description, tags and categoryId as
 the upload built them. Others, and pinned text, change in the state only.
 Upload fills what it can locally and records the rest as `unresolved_links`.
@@ -2192,6 +2193,42 @@ hand`) and never uploaded with a past `publishAt`.
 `youtube_series.py` turns 21 of its 22 tests red (the one left is the test that
 replan alone does not re-time); `tests/test_youtube_channel.py` `-k 0530`
 (disabling the 15-minute check in `publish_at_refusal` turns 1 red).*
+
+*Long-video lane, public-only links, description replace (D-064, DEC-127,
+DEC-128, DEC-129).* Playbook v3.3 s3: one video a day per format. An item is
+long-form when it is a series' full story, `part == "full"` (set from a
+`-full-story` folder whose series has parts; `youtube_channel.item_format`,
+`is_long`). No state field is added. Each format has its own slots: a long
+video posts at the day's first slot time (`publish_time` + 0), the same
+instant as that day's Short, and never blocks, fills or bumps a Short's day.
+`held_days(state, tz, lane)` and `_holders(state, skip, lane)` count one
+format; `assign_dates` dates Shorts as before and a long video on the first
+day, on or after its Part 1's day, with no long video (holds are for Shorts
+and do not apply); `check_moves` refuses two items of one format on one
+instant and two long videos on one local day; `plan_bump` moves only Shorts in
+its cascade and sends a long item to `plan_long` (that day's first slot,
+nothing else moves; "next" skips days that have a long video); `plan_replan`
+leaves long videos where they are; `plan_retime` ranks slot indexes per format
+(a long video past its day's first is held); a long video on a held day does
+not clear the hold (`held_day_of(..., rec)`); a plan file may put one Short
+(or a hold) and one long video on a day, and refuses two of one format.
+**Links to public targets** (`linkable_id`): a placeholder fills only when the
+target is public, or goes public at or before the linking item; an undated
+linker links only to public videos. It applies wherever placeholders fill
+(`_fill`, upload, pinned drafts), so a pinned `[LINK NEXT PART]` waits for the
+next part to go public. The 3-hour guard is unchanged.
+**`youtube-description --profile P --item ID --file F [--dry-run]`**
+(`youtube_plan.set_description`): the file's text (a BOM, CRLF line ends and
+trailing line breaks dropped, nothing else) replaces the description, the way
+`youtube-title` replaces a title: `videos.list` first, every other writable
+snippet field sent back as read, 51 units charged and ledgered before the
+calls, no retry; state only for an item not uploaded; a retired item is
+refused. It is stored as `description_override`, and an import keeps the
+stored description while that is set; links, the footer and the guard still
+work on the stored text.
+*Verification anchor (10.13, D-064): 2027-01-01, branch `l1-long-lane`;
+`tests/test_youtube_long_lane.py`, `tests/test_youtube_description.py`
+(Google mocked, network refused).*
 
 ### 10.14 Instagram through Buffer (I1, D-030, DEC-071, DEC-072)
 

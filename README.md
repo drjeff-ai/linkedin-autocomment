@@ -408,7 +408,12 @@ for the counts.** Files on disk are derived output, never state.
   [--dry-run]` sets a not-yet-public video private with no publish time and
   takes it out of its playlist; it is never deleted or published again.
   `youtube-title --profile P --item ID --title TEXT [--dry-run]` changes one
-  title, verbatim. `youtube-apply-plan --profile P --plan F.json [--dry-run]`
+  title, verbatim. `youtube-description --profile P --item ID --file F
+  [--dry-run]` replaces one description with a UTF-8 file's text, verbatim;
+  it wins over youtube.md from then on. A series' full story is a long video:
+  it posts on its Part 1's day beside the Short and never moves the Shorts
+  queue, and a `[LINK ...]` placeholder fills only once its target is public
+  by the time the linking video is. `youtube-apply-plan --profile P --plan F.json [--dry-run]`
   applies a whole plan (retire, moves, holds, titles) and refuses before any
   call if it does not fit today's quota.
   `youtube-footer --profile P [--dry-run]` adds the profile's

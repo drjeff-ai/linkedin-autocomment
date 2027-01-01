@@ -451,29 +451,31 @@ def test_teratoma_replan_matches_the_dispatch(env):
     code, summary = ys.replan(PROFILE, now=NOW, api=api, out=env["out"])
     assert code == 0, env["lines"]
     d = dates()
+    # D-064: the full stories are long videos in their own lane. Replan deals
+    # the Shorts over the Short slots only; the full stories keep their dates.
     want = {"TH-030-tos-1-the-driver-doesnt-leave": noon(12, 25),
             "TH-031-tos-2-launch-requirements": noon(12, 26),
             "TH-032-tos-3-the-customer": noon(12, 27),
             "TH-033-tos-4-delivered": noon(12, 28),
             "TH-034-tos-5-youre-up-next": noon(12, 29),
-            "TH-045-tos-full-story": noon(12, 30),
-            "TH-035-ns-1-graveyard": noon(12, 31),
-            "TH-036-ns-2-under-your-bed": noon(1, 1, 2027),
-            "TH-037-ns-3-footprints": noon(1, 2, 2027),
-            "TH-038-ns-4-its-in-yours": noon(1, 3, 2027),
+            "TH-035-ns-1-graveyard": noon(12, 30),
+            "TH-036-ns-2-under-your-bed": noon(12, 31),
+            "TH-037-ns-3-footprints": noon(1, 1, 2027),
+            "TH-038-ns-4-its-in-yours": noon(1, 2, 2027),
             "TH-039-ns-5-214": noon(1, 4, 2027),
-            "TH-046-ns-full-story": noon(1, 5, 2027)}
+            "TH-046-ns-full-story": noon(1, 3, 2027),
+            "TH-045-tos-full-story": noon(1, 5, 2027)}
     for k, v in want.items():
         assert d[k] == v, (k, d[k], v)
     # The plain items and today's TH-017 did not move.
     assert d["TH-017-plain"] == noon(12, 12) and d["TH-029-plain"] == noon(12, 24)
     moved = [u[1] for u in api.updates]
-    assert len(moved) == 8
+    assert len(moved) == 6 and "v045" not in moved and "v046" not in moved
     # Latest new date first.
-    assert moved[0] == "v046" and moved[-1] == "v034"
+    assert moved[0] == "v039" and moved[-1] == "v034"
     for vid, rec in ((r["video_id"], r) for r in state()["items"].values()):
         assert api.videos[vid]["status"]["publishAt"] == rec["publish_at"]
-    assert summary["units"] == 1 + 1 + 8 * 50
+    assert summary["units"] == 1 + 1 + 6 * 50
     assert state()["move_batch"] is None
     assert state()["items"]["TH-034-tos-5-youre-up-next"]["moves"][0]["reason"] == "replan"
 
@@ -558,7 +560,8 @@ def test_replan_dry_run_lists_moves_and_units_and_calls_nothing(env):
     seed(recs)
     before = dates()
     code, summary = ys.replan(PROFILE, dry_run=True, now=NOW, api=NoGoogle(), out=env["out"])
-    assert code == 0 and len(summary["moves"]) == 8 and summary["units"] == 402
+    # D-064: the two full stories keep their dates (long lane), so 6 moves.
+    assert code == 0 and len(summary["moves"]) == 6 and summary["units"] == 302
     assert dates() == before and quota_entries() == []
     assert any("WOULD MOVE: TH-034-tos-5-youre-up-next" in x for x in env["lines"])
 
@@ -566,10 +569,10 @@ def test_replan_dry_run_lists_moves_and_units_and_calls_nothing(env):
 def test_replan_over_budget_refuses_and_makes_no_call(env):
     recs = teratoma_today()
     seed(recs)
-    spend_today(10000 - 1500 - 300)        # 300 left above the reserve; 402 needed
+    spend_today(10000 - 1500 - 300)        # 300 left above the reserve; 302 needed
     before = dates()
     code, summary = ys.replan(PROFILE, now=NOW, api=NoGoogle(), out=env["out"])
-    assert code == yt.EXIT_REFUSED and "402" in summary["refused"]
+    assert code == yt.EXIT_REFUSED and "302" in summary["refused"]
     assert dates() == before
     assert quota_entries() == [] and usage_lines(env) == []
 
@@ -671,11 +674,13 @@ def test_a_stopped_batch_leaves_a_gap_and_replan_finishes_it(env):
     assert len(summary["moved"]) == 2
     st = state()
     assert st["move_batch"] and sum(m["done"] for m in st["move_batch"]["moves"]) == 2
-    # The two moves made were the two latest new dates: Jan 5 (ns full story)
-    # and Jan 4 (ns 5). In a reorder those dates are still held by items yet to
-    # move, so a stop can leave a shared day; the batch's original dates are
-    # what the rerun plans from (DEC-093).
-    assert dates()["TH-046-ns-full-story"] == noon(1, 5, 2027)
+    # The two moves made were the two latest new dates: Jan 4 (ns 5) and Jan 2
+    # (ns 4). In a reorder those dates are still held by items yet to move, so
+    # a stop can leave a shared day; the batch's original dates are what the
+    # rerun plans from (DEC-093). The full stories are long videos and never
+    # move in a replan (D-064).
+    assert dates()["TH-039-ns-5-214"] == noon(1, 4, 2027)
+    assert dates()["TH-046-ns-full-story"] == noon(1, 3, 2027)
     # move_dates alone refuses while a batch is unfinished.
     code, s2 = ys.move_dates(PROFILE, [("TH-020-plain", noon(2, 1, 2027))], now=NOW,
                              api=NoGoogle(), out=env["out"])
@@ -685,8 +690,8 @@ def test_a_stopped_batch_leaves_a_gap_and_replan_finishes_it(env):
     assert code == 0, env["lines"]
     d = dates()
     assert d["TH-034-tos-5-youre-up-next"] == noon(12, 29)
-    assert d["TH-045-tos-full-story"] == noon(12, 30)
-    assert d["TH-035-ns-1-graveyard"] == noon(12, 31)
+    assert d["TH-045-tos-full-story"] == noon(1, 5, 2027)
+    assert d["TH-035-ns-1-graveyard"] == noon(12, 30)
     assert len(set(d.values())) == len(d)
     assert state()["move_batch"] is None
 
@@ -698,8 +703,14 @@ TH_DESC = ("Some story.\n\nTerms of Service, part %d of 5. A Teratoma House horr
 
 
 def linked_teratoma():
+    """Teratoma with link placeholders, each full story on its Part 1's day
+    (D-064: a link fills only to a video public by the time the linker is)."""
     recs = teratoma_today()
     for r in recs:
+        if r["id"] == "TH-045-tos-full-story":
+            r["publish_at"] = noon(12, 25)
+        if r["id"] == "TH-046-ns-full-story":
+            r["publish_at"] = noon(12, 29)
         if r.get("series_key") and r.get("part") != "full":
             r["description"] = TH_DESC % r["part"]
             r["pinned_comment"] = ("Part %d: [LINK NEXT PART]\nThe full story in one video: "
@@ -727,9 +738,10 @@ def test_fill_links_fills_the_ten_descriptions_and_keeps_tags(env):
         assert snippet == {"title": r["title"], "description": rec["description"],
                            "tags": r["tags"], "categoryId": "27"}
         assert rec.get("unresolved_links") is None
-    # Pinned text is filled in state only; NEXT PART resolves except after part 5.
+    # Pinned text is filled in state only. NEXT PART goes public a day later,
+    # so it waits until that part is public (D-064 L2); never after part 5.
     assert st["TH-030-tos-1-the-driver-doesnt-leave"]["pinned_comment"] == (
-        "Part 2: https://youtu.be/v031\nThe full story in one video: https://youtu.be/v045")
+        "Part 2: [LINK NEXT PART]\nThe full story in one video: https://youtu.be/v045")
     assert "[LINK NEXT PART]" in st["TH-034-tos-5-youre-up-next"]["pinned_comment"]
     assert all(u[0] == "snippet" for u in api.updates) and len(api.updates) == 10
     # A rerun has nothing left to send.
@@ -772,7 +784,8 @@ def test_fill_links_stops_before_the_reserve(env):
 def test_upload_fills_what_it_can_and_records_the_rest(env):
     from test_youtube_channel import FakeApi as UploadApi
     folder = copy_folder(env, "TH-034-tos-5-youre-up-next")
-    full = item("TH-045-tos-full-story", noon(1, 5, 2027), series_key="tos", part="full",
+    # The full story goes public with part 5 (D-064), so its link may go in.
+    full = item("TH-045-tos-full-story", noon(12, 29), series_key="tos", part="full",
                 series_name="Terms of Service")
     part4 = tos(4, 28)
     seed([part4, full, tos(5, 29, status=yt.QUEUED, source_folder=folder,
@@ -987,8 +1000,9 @@ def public_on_server(api, recs):
 
 
 def test_a_public_video_gets_one_unapproved_pinned_draft(env):
-    part1 = tos(1, 11, pinned_comment="Part 2: [LINK PART 2]\nFull: [LINK FULL VIDEO]")
-    recs = [part1, tos(2, 12), item("TH-045-tos-full-story", noon(12, 30), series_key="tos",
+    # Both targets are public by now (D-064 L2: a link goes in once it works).
+    part1 = tos(1, 10, pinned_comment="Part 2: [LINK PART 2]\nFull: [LINK FULL VIDEO]")
+    recs = [part1, tos(2, 11), item("TH-045-tos-full-story", noon(12, 10), series_key="tos",
                                     part="full", series_name="Terms of Service")]
     seed(recs)
     api = SeriesApi(env)
@@ -1098,7 +1112,7 @@ def client(env, monkeypatch):
 def test_dashboard_view_shows_series_out_of_order(client):
     seed(teratoma_today())
     d = client.get("/api/youtube/%s/publishing" % PROFILE).get_json()
-    assert len(d["series"]["out_of_order"]) == 8 and d["series"]["move_units"] == 402
+    assert len(d["series"]["out_of_order"]) == 6 and d["series"]["move_units"] == 302
 
 
 def test_dashboard_fix_order_needs_dry_run_or_confirm(client):
@@ -1107,7 +1121,7 @@ def test_dashboard_fix_order_needs_dry_run_or_confirm(client):
     assert r.status_code == 400
     r = client.post("/api/youtube/%s/publishing/replan" % PROFILE, json={"dry_run": True})
     body = r.get_json()
-    assert r.status_code == 200 and len(body["moves"]) == 8 and body["units"] == 402
+    assert r.status_code == 200 and len(body["moves"]) == 6 and body["units"] == 302
     assert quota_entries() == []
 
 

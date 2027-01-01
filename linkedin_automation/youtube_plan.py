@@ -11,6 +11,8 @@
   part=snippet``) after reading the current snippet, so every other snippet
   field goes back as it was. The text is used verbatim (DEC-005) and stored as
   ``title_override``, which wins over youtube.md from then on.
+* :func:`set_description` does the same for a description read from a file
+  (D-064 L3), stored as ``description_override``.
 * :func:`apply_plan` reads a plan file (a JSON list of ``{date, item}``,
   ``{date, hold_label}``, ``{retire: [...]}`` and ``{titles: {item: title}}``),
   works out every action, checks the units against today's quota (the comment
@@ -40,6 +42,7 @@ logger = logging.getLogger(__name__)
 SNIPPET_WRITABLE = ("title", "description", "tags", "categoryId",
                     "defaultLanguage", "defaultAudioLanguage")
 TITLE_UNITS = ys.LIST_UNITS + ys.UPDATE_UNITS
+DESCRIPTION_UNITS = ys.LIST_UNITS + ys.UPDATE_UNITS
 PLAN_KEYS = ({"date", "item"}, {"date", "hold_label"}, {"retire"}, {"titles"})
 
 
@@ -67,10 +70,13 @@ def _check_slot(day, cfg, now, what):
 
 
 def _videos_on(state, cfg, day, final=None):
-    """Item ids with a normal slot on local ``day`` (``final`` overrides dates)."""
+    """Short ids with a normal slot on local ``day`` (``final`` overrides
+    dates). A long video (D-064) does not take a Short's day."""
     final = final or {}
     out = []
     for item_id, rec in state["items"].items():
+        if yt.is_long(rec):
+            continue
         iso = final.get(item_id, rec.get("publish_at"))
         if iso and ys.held_day_of({yt.HELD_FIELD: {day.isoformat(): ""}}, cfg, iso) == day:
             out.append(item_id)
@@ -354,6 +360,107 @@ def set_title(profile, item_id, title, dry_run=False, now=None, api=None, out=pr
     return yt._run(profile, "title", dry_run, out, body)
 
 
+# ── descriptions (D-064 L3) ───────────────────────────────────────────────
+
+def read_description_file(path):
+    """The file's text for ``youtube-description``. Verbatim (DEC-005) apart
+    from the file's own wrapping: a UTF-8 BOM, CRLF line ends and the line
+    breaks after the last line are not part of the text."""
+    try:
+        with open(path, encoding="utf-8-sig") as f:
+            text = f.read()
+    except (OSError, UnicodeDecodeError) as exc:
+        raise yt.YouTubeRefused("description file %s is unreadable (%s)" % (path, exc))
+    return text.replace("\r\n", "\n").rstrip("\n")
+
+
+def check_description(text):
+    """Refuse a description YouTube would refuse. The text is never changed."""
+    if not isinstance(text, str) or not text.strip():
+        raise yt.YouTubeRefused("the description is empty")
+    if len(text) > yt.DESCRIPTION_LIMIT:
+        raise yt.YouTubeRefused("the description is %d characters; YouTube allows %d, "
+                                "and it is never cut" % (len(text), yt.DESCRIPTION_LIMIT))
+    if "<" in text or ">" in text:
+        raise yt.YouTubeRefused("YouTube refuses < and > in a description")
+
+
+def _description_one(profile, cfg, state, session, item_id, text, now, out, dry_run):
+    """Set one description inside a held lock. Returns ``(changed, error)``."""
+    rec = _record(state, item_id)
+    check_description(text)
+    if rec.get("status") == yt.RETIRED:
+        raise yt.YouTubeRefused("%s is retired; its description is left alone" % item_id)
+    if rec.get("status") == yt.ATTEMPTING:
+        raise yt.YouTubeRefused("%s: its upload is not resolved" % item_id)
+    old = rec.get("description")
+    if old == text and rec.get(yt.DESCRIPTION_OVERRIDE) == text:
+        out("  DESCRIPTION SAME: %s" % item_id)
+        return False, None
+    vid = rec.get("video_id")
+    if dry_run:
+        out("  WOULD SET DESCRIPTION: %s  %d -> %d characters%s" % (
+            item_id, len(old or ""), len(text),
+            ", %d units" % DESCRIPTION_UNITS if vid else " (not uploaded: state only)"))
+        return True, None
+    if vid:
+        try:
+            parts = session.call(ys.LIST_UNITS, "videos.list snippet,status", item_id,
+                                 session.api.video_parts, [vid]).get(vid)
+        except (youtube_api.YouTubeApiError, ys.OverBudget) as exc:
+            return False, "%s: %s" % (item_id, exc)
+        if parts is None:
+            raise yt.YouTubeRefused("%s: YouTube does not return video %s; nothing was "
+                                    "changed" % (item_id, vid))
+        current = parts["snippet"]
+        if not current.get("categoryId"):
+            raise yt.YouTubeRefused("%s: YouTube returned no categoryId; nothing was "
+                                    "changed" % item_id)
+        snippet = {k: current[k] for k in SNIPPET_WRITABLE if k in current}
+        snippet["description"] = text
+        try:
+            session.call(ys.UPDATE_UNITS, "videos.update snippet", item_id,
+                         session.api.update_video_snippet, vid, snippet)
+        except (youtube_api.YouTubeApiError, ys.OverBudget) as exc:
+            return False, "%s: %s" % (item_id, exc)
+    rec.setdefault("description_changes", []).append({"at": yt.utc_z(now), "from": old,
+                                                      "to": text})
+    rec["description"] = text
+    rec[yt.DESCRIPTION_OVERRIDE] = text
+    rec["unresolved_links"] = (re.findall(r"\[LINK[^\]\n]*\]?", text) or None) if vid \
+        else None
+    rec["updated_at"] = yt.utc_z(now)
+    yt.save_state(profile, state)
+    out("  DESCRIPTION SET: %s  %d characters%s" % (item_id, len(text),
+                                                   "" if vid else " (state only)"))
+    return True, None
+
+
+def set_description(profile, item_id, path, dry_run=False, now=None, api=None, out=print):
+    """``youtube-description``: replace ``item_id``'s description with the
+    file's text, verbatim."""
+    now = now or datetime.now(timezone.utc)
+    api = api or youtube_api
+
+    def body(cfg, summary, tag, refuse):
+        text = read_description_file(path)
+        state = yt.load_state(profile)
+        rec = _record(state, item_id)
+        session = ys._Session(profile, cfg, api, now)
+        if rec.get("video_id") and not dry_run and not session.can(DESCRIPTION_UNITS):
+            raise ys.OverBudget("quota: the description change needs %d units and %d are "
+                                "left today; nothing was changed"
+                                % (session.cost(DESCRIPTION_UNITS), max(session.room(), 0)))
+        changed, error = _description_one(profile, cfg, state, session, item_id, text, now,
+                                          out, dry_run)
+        summary.update(item=item_id, changed=changed, error=error)
+        out("%s: %s%s" % (tag, ("would change" if dry_run else "changed") if changed
+                          else "unchanged", ", error: %s" % error if error else ""))
+        return (yt.EXIT_ERROR if error else yt.EXIT_OK), summary
+
+    return yt._run(profile, "description", dry_run, out, body)
+
+
 # ── the description footer backfill (R21, DEC-114) ──────────────────────────
 
 def footer_candidates(state):
@@ -514,10 +621,6 @@ def plan_actions(state, cfg, plan, now):
     if state.get("move_batch"):
         raise yt.YouTubeRefused("an earlier move batch stopped part way; run "
                                 "youtube-replan to finish it first")
-    days = [d for d, _i in plan["calendar"]] + [d for d, _l in plan["holds"]]
-    for d in set(days):
-        if days.count(d) > 1:
-            raise yt.YouTubeRefused("plan: %s appears more than once" % d.isoformat())
     named = [i for _d, i in plan["calendar"]]
     for i in set(named):
         if named.count(i) > 1:
@@ -526,6 +629,16 @@ def plan_actions(state, cfg, plan, now):
         raise yt.YouTubeRefused("plan: an item is retired twice")
     for item_id in named + plan["retire"] + list(plan["titles"]):
         _record(state, item_id)
+    # D-064: a day takes one Short (or hold) and one long video.
+    for lane in (yt.FORMAT_SHORT, yt.FORMAT_LONG):
+        days = [d for d, i in plan["calendar"]
+                if yt.item_format(state["items"][i]) == lane]
+        if lane == yt.FORMAT_SHORT:
+            days += [d for d, _l in plan["holds"]]
+        for d in set(days):
+            if days.count(d) > 1:
+                raise yt.YouTubeRefused("plan: %s appears more than once%s" % (
+                    d.isoformat(), " for a long video" if lane == yt.FORMAT_LONG else ""))
     both = sorted(set(named) & set(plan["retire"]))
     if both:
         raise yt.YouTubeRefused("plan: %s is both placed and retired" % ", ".join(both))
@@ -549,7 +662,7 @@ def plan_actions(state, cfg, plan, now):
         moves.append((item_id, target))
     # The moves are checked on the state as it will be after the retirements.
     sim = _without_dates(state, retire_ids)
-    checked = ys.check_moves(sim, moves, now)
+    checked = ys.check_moves(sim, moves, now, cfg=cfg)
     final = {i: n for i, _o, n in checked}
     holds = []
     for day, label in sorted(plan["holds"]):
