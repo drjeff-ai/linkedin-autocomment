@@ -211,18 +211,30 @@ def check_moves(state, moves, now, session=None, cfg=None):
             raise yt.YouTubeRefused("%s publishes within 2 hours (%s)"
                                     % (item_id, yt.utc_z(old)))
         out.append((item_id, rec.get("publish_at"), yt.utc_z(when)))
-    final = {}
+    # A Short and a long video may share an instant (D-064: one a day per
+    # format); two of one format may not, and two long videos never share a
+    # local day.
+    cfg = cfg or (session.cfg if session is not None else None)
+    final, long_days = {}, {}
     moved = {i: new for i, _old, new in out}
     for item_id, rec in state["items"].items():
         iso = moved.get(item_id, rec.get("publish_at"))
         when = yt.parse_instant(iso) if iso else None
         if when is None:
             continue
-        other = final.get(when)
+        lane = yt.item_format(rec)
+        other = final.get((lane, when))
         if other is not None:
             raise yt.YouTubeRefused("%s and %s would share the slot %s"
                                     % (other, item_id, yt.utc_z(when)))
-        final[when] = item_id
+        final[(lane, when)] = item_id
+        if lane == yt.FORMAT_LONG and cfg is not None and rec.get("status") != yt.RETIRED:
+            long_days.setdefault(when.astimezone(cfg.tz).date(), []).append(item_id)
+    for day, ids in sorted(long_days.items()):
+        # Only a day this batch puts a long video on is refused.
+        if len(ids) > 1 and any(i in moved for i in ids):
+            raise yt.YouTubeRefused("%s would put two long videos on %s; one a day"
+                                    % (" and ".join(sorted(ids)), day.isoformat()))
     if session is not None:
         n_up = sum(1 for i, _o, _n in out if state["items"][i].get("video_id"))
         units = move_units(n_up, session.connected)
@@ -257,7 +269,7 @@ def apply_moves(profile, cfg, state, moves, session, now, out, dry_run=False,
         left = sum(1 for m in pending.get("moves", []) if not m.get("done"))
         raise yt.YouTubeRefused("an earlier move batch stopped part way (%d move(s) not "
                                 "made); run youtube-replan to finish it" % left)
-    checked = check_moves(state, moves, now, session=session)
+    checked = check_moves(state, moves, now, session=session, cfg=cfg)
     up = [i for i, _o, _n in checked if state["items"][i].get("video_id")]
     units = move_units(len(up), session.connected)
     summary = {"moves": [list(x) for x in checked], "units": units, "moved": [],
@@ -268,7 +280,7 @@ def apply_moves(profile, cfg, state, moves, session, now, out, dry_run=False,
             "WOULD MOVE" if dry_run else "MOVE", item_id, _label(old, cfg),
             _label(new, cfg), "" if state["items"][item_id].get("video_id")
             else " (not uploaded: state only)"))
-        day = held_day_of(state, cfg, new)
+        day = held_day_of(state, cfg, new, state["items"][item_id])
         if day is not None:
             out("  %s: %s  (%r), %s takes it" % (
                 "WOULD CLEAR HOLD" if dry_run else "CLEAR HOLD", day.isoformat(),
@@ -321,7 +333,7 @@ def apply_moves(profile, cfg, state, moves, session, now, out, dry_run=False,
         rec["publish_at"] = new
         rec.setdefault("moves", []).append({"at": yt.utc_z(now), "from": old, "to": new,
                                             "reason": reason})
-        day = held_day_of(state, cfg, new)
+        day = held_day_of(state, cfg, new, state["items"][item_id])
         if day is not None:
             label = yt.clear_hold(state, day)
             out("  HOLD CLEARED: %s  (%r), %s takes it" % (day.isoformat(), label, item_id))
@@ -337,11 +349,12 @@ def apply_moves(profile, cfg, state, moves, session, now, out, dry_run=False,
     return summary
 
 
-def held_day_of(state, cfg, iso):
+def held_day_of(state, cfg, iso, rec=None):
     """The held local date whose normal slot ``iso`` is, or None (R14). Only a
-    normal slot fills a held day; an extra at ``extra_time`` does not."""
+    normal slot fills a held day; an extra at ``extra_time`` does not, and
+    neither does a long video (``rec``, D-064): a hold keeps a Short's day."""
     when = yt.parse_instant(iso)
-    if when is None:
+    if when is None or (rec is not None and yt.is_long(rec)):
         return None
     day = when.astimezone(cfg.tz).date()
     if not yt.is_held(state, day):
@@ -397,6 +410,10 @@ def plan_replan(state, cfg, now):
         if rec.get("topical"):
             # R12: a topical video keeps the date Jeff gave it (DEC-092); the
             # others fill the slots around it.
+            continue
+        if yt.is_long(rec):
+            # D-064: a long video stays in its own lane on its own date; the
+            # Shorts are dealt over Short slots only.
             continue
         cur = yt.parse_instant(rec.get("publish_at"))
         slot = yt.parse_instant(original.get(item_id, rec.get("publish_at")))
@@ -490,7 +507,9 @@ def plan_retime(state, cfg, now, through=None):
     """``(moves, held, later)`` for putting every item with a future
     ``publish_at`` at ``slot_time(its local date, cfg, its slot index)``.
 
-    An item's slot index is its place among that day's dated items, by time.
+    An item's slot index is its place among that day's dated items of its
+    format, by time (D-064: a long video has its own one-a-day lane, so it
+    re-times to the day's first slot time beside the Short).
     ``moves`` is ``[(item_id, old_iso, new_iso)]``; ``held`` is ``[(item_id,
     old_iso, reason)]`` for an item that keeps its time; ``later`` counts the
     items dated after ``through`` (a local date), left alone."""
@@ -498,24 +517,28 @@ def plan_retime(state, cfg, now, through=None):
     for item_id, rec in state["items"].items():
         when = yt.parse_instant(rec.get("publish_at"))
         if when is not None:
-            by_day.setdefault(when.astimezone(cfg.tz).date(), []).append((when, item_id))
+            key = (when.astimezone(cfg.tz).date(), yt.item_format(rec))
+            by_day.setdefault(key, []).append((when, item_id))
     moves, held, later = [], [], 0
-    for day in sorted(by_day):
-        if not any(w > now for w, _i in by_day[day]):
+    for key in sorted(by_day):
+        day, lane = key
+        per_day = 1 if lane == yt.FORMAT_LONG else cfg.per_day
+        if not any(w > now for w, _i in by_day[key]):
             continue
         if through is not None and day > through:
-            later += sum(1 for w, _i in by_day[day] if w > now)
+            later += sum(1 for w, _i in by_day[key] if w > now)
             continue
-        ranked = sorted(by_day[day])
+        ranked = sorted(by_day[key])
         day_moves, day_held = [], []
         for index, (old, item_id) in enumerate(ranked):
             if old <= now:
                 continue
             rec = state["items"][item_id]
-            if index >= cfg.per_day:
+            if index >= per_day:
                 day_held.append((item_id, rec["publish_at"],
-                                 "video %d of its day; per_day is %d"
-                                 % (index + 1, cfg.per_day)))
+                                 "%svideo %d of its day; per_day is %d"
+                                 % ("long " if lane == yt.FORMAT_LONG else "",
+                                    index + 1, per_day)))
                 continue
             new = _utc(yt.slot_time(day, cfg, index))
             if new == old:
@@ -692,8 +715,8 @@ def _fill(profile, cfg, state, session, now, out, dry_run):
         desc, pin = rec.get("description"), rec.get("pinned_comment")
         if yt.LINK_MARK not in (desc or "") and yt.LINK_MARK not in (pin or ""):
             continue
-        new_desc, desc_left = yt.fill_placeholders(desc, rec, targets)
-        new_pin, pin_left = yt.fill_placeholders(pin, rec, targets)
+        new_desc, desc_left = yt.fill_placeholders(desc, rec, targets, now)
+        new_pin, pin_left = yt.fill_placeholders(pin, rec, targets, now)
         changed = False
         if new_pin != pin:
             out("  %s PINNED: %s" % ("WOULD FILL" if dry_run else "FILLED", rec["id"]))
@@ -707,7 +730,7 @@ def _fill(profile, cfg, state, session, now, out, dry_run):
                 result["units"] += UPDATE_UNITS
                 result["filled"].append(rec["id"])
             elif result["stopped"] is not None:
-                desc_left = yt.fill_placeholders(desc, rec, {})[1]
+                desc_left = yt.fill_placeholders(desc, rec, {}, now)[1]
             else:
                 try:
                     session.call(UPDATE_UNITS, "videos.update snippet", rec["id"],
@@ -717,7 +740,7 @@ def _fill(profile, cfg, state, session, now, out, dry_run):
                     result["stopped"] = {"item": rec["id"], "error": str(exc),
                                          "quota": isinstance(exc, OverBudget)}
                     out("  STOP: %s  (%s); the rest wait for the next run" % (rec["id"], exc))
-                    desc_left = yt.fill_placeholders(desc, rec, {})[1]
+                    desc_left = yt.fill_placeholders(desc, rec, {}, now)[1]
                 else:
                     rec["description"] = new_desc
                     result["units"] += UPDATE_UNITS
@@ -969,7 +992,7 @@ def create_pinned_drafts(profile, dry_run=False, now=None, api=None, out=print):
                     % (rec["id"], st.get("privacyStatus") or "not returned"))
                 summary["waiting"].append(rec["id"])
                 continue
-            text, left = yt.fill_placeholders(rec["pinned_comment"], rec, targets)
+            text, left = yt.fill_placeholders(rec["pinned_comment"], rec, targets, now)
             if left:
                 when = yt.parse_instant(rec.get("publish_at") or rec.get("uploaded_at"))
                 if now - when < PINNED_WAIT:
@@ -1176,14 +1199,45 @@ def _check_target(rec, now):
         raise yt.YouTubeRefused("%s publishes within 2 hours (%s)" % (item_id, yt.utc_z(old)))
 
 
-def _holders(state, skip):
-    """``{utc instant: item_id}`` for every dated item except ``skip``."""
+def _holders(state, skip, lane=yt.FORMAT_SHORT):
+    """``{utc instant: item_id}`` for every dated item of format ``lane``
+    except ``skip`` (D-064: each format has its own slots)."""
     held = {}
     for item_id, rec in state["items"].items():
         when = yt.parse_instant(rec.get("publish_at"))
-        if when is not None and item_id != skip:
+        if when is not None and item_id != skip and yt.item_format(rec) == lane:
             held[_utc(when)] = item_id
     return held
+
+
+def plan_long(state, cfg, item_id, date, now):
+    """``([], target_iso)`` for a long video (D-064): it takes ``date`` at the
+    first slot time, on top of whatever Short that day has, and nothing else
+    moves. "Next" is the earliest day at least 2 hours away with no long
+    video; holds are for Shorts and do not apply. Refuses a day that already
+    has another long video."""
+    rec = _target(state, item_id, now)
+    others = {"items": {i: r for i, r in state["items"].items()
+                        if i != item_id and r.get("status") != yt.RETIRED}}
+    longs = yt.held_days(others, cfg.tz, yt.FORMAT_LONG)
+    if date is None or date == NEXT:
+        day = next_date(cfg, now, MODE_BUMP)
+        while longs[day]:
+            day += timedelta(days=1)
+    else:
+        day = resolve_date(date, cfg, now, MODE_BUMP)
+    slot = yt.slot_time(day, cfg, 0)
+    if slot - now < LOCK_AHEAD:
+        raise yt.YouTubeRefused("%s is under 2 hours away" % yt.utc_z(slot))
+    if longs[day]:
+        other = sorted(i for i, r in others["items"].items() if yt.is_long(r)
+                       and yt.parse_instant(r.get("publish_at")) is not None
+                       and yt.parse_instant(r["publish_at"]).astimezone(cfg.tz).date() == day)
+        raise yt.YouTubeRefused("%s is already the long video on %s; one long video a day"
+                                % (", ".join(other), day.isoformat()))
+    if yt.parse_instant(rec.get("publish_at")) == _utc(slot):
+        raise yt.YouTubeRefused("%s already publishes then" % item_id)
+    return [], yt.utc_z(slot)
 
 
 def plan_extra(state, cfg, item_id, date, now):
@@ -1194,7 +1248,7 @@ def plan_extra(state, cfg, item_id, date, now):
     when = extra_time(resolve_date(date, cfg, now, MODE_EXTRA), cfg)
     if when - now < LOCK_AHEAD:
         raise yt.YouTubeRefused("%s is under 2 hours away" % yt.utc_z(when))
-    other = _holders(state, item_id).get(_utc(when))
+    other = _holders(state, item_id, yt.item_format(state["items"][item_id])).get(_utc(when))
     if other:
         raise yt.YouTubeRefused("%s already holds %s" % (other, yt.utc_z(when)))
     if yt.parse_instant(rec.get("publish_at")) == _utc(when):
@@ -1214,8 +1268,13 @@ def plan_bump(state, cfg, item_id, date, now):
 
     R14: a held day is taken. The cascade steps over it (so it never ends
     there), and "next" skips it. An explicit ``date`` on a held day is
-    allowed; the move clears the hold (:func:`apply_moves`)."""
+    allowed; the move clears the hold (:func:`apply_moves`).
+
+    D-064: only Shorts are in the cascade. A long video in the way is not
+    moved, and a long ``item_id`` goes through :func:`plan_long` instead."""
     rec = _target(state, item_id, now)
+    if yt.is_long(rec):
+        return plan_long(state, cfg, item_id, date, now)
     holds = yt.held_dates(state)
     slot = yt.slot_time(resolve_date(date, cfg, now, MODE_BUMP, holds), cfg, 0)
     if slot - now < LOCK_AHEAD:
@@ -1403,7 +1462,7 @@ def _deadline_target(state, cfg, item_id, last, now, extra_only=False):
     today = now.astimezone(cfg.tz).date()
     days = [today + timedelta(days=n) for n in range((last - today).days + 1)]
     others = {"items": {i: r for i, r in state["items"].items() if i != item_id}}
-    taken = yt.held_days(others, cfg.tz)
+    taken = yt.held_days(others, cfg.tz, yt.item_format(state["items"][item_id]))
     holds = yt.held_dates(state)
     title = (yt.display_title(state["items"][item_id]) or "").strip().casefold()
     one_a_day = not cfg.extra_videos
@@ -1421,7 +1480,7 @@ def _deadline_target(state, cfg, item_id, last, now, extra_only=False):
             return MODE_BUMP, day
     if one_a_day:
         return next(((MODE_BUMP, day) for day in reversed(days) if bumpable(day)), None)
-    holders = _holders(state, item_id)
+    holders = _holders(state, item_id, yt.item_format(state["items"][item_id]))
     for day in days:
         when = extra_time(day, cfg)
         if when - now >= LOCK_AHEAD and _utc(when) not in holders:
@@ -1439,7 +1498,7 @@ def _posting_target(state, cfg, item_id, line, now):
         return _deadline_target(state, cfg, item_id, dates[0], now,
                                 extra_only=bool(line.get("trend")))
     extra = line["mode"] == youtube_posting.MODE_EXTRA and cfg.extra_videos
-    holders = _holders(state, item_id)
+    holders = _holders(state, item_id, yt.item_format(state["items"][item_id]))
     for day in dates:
         when = extra_time(day, cfg) if extra else yt.slot_time(day, cfg, 0)
         if when - now >= LOCK_AHEAD and not (extra and _utc(when) in holders):

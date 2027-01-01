@@ -1125,33 +1125,50 @@ def plan_sort_key(rec, state, prefix=DEFAULT_ITEM_PREFIX, _cache=None):
 
 
 def link_targets(state):
-    """``{series_key: {part or "full": video_id}}`` for every series member
+    """``{series_key: {part or "full": record}}`` for every series member
     YouTube has (a video id). A retired video is never a link target."""
     out = {}
     for rec in state["items"].values():
         if rec.get("status") == RETIRED:
             continue
         if rec.get("series_key") and rec.get("video_id") and rec.get("part") is not None:
-            out.setdefault(rec["series_key"], {})[rec["part"]] = rec["video_id"]
+            out.setdefault(rec["series_key"], {})[rec["part"]] = rec
     return out
 
 
-def fill_placeholders(text, rec, targets):
-    """``(text, unresolved)``: each known placeholder whose target has a video
-    id replaced by ``https://youtu.be/<id>``. ``unresolved`` lists the
-    placeholders left, known or not, in order."""
+def linkable_id(target, rec, now):
+    """The target's video id when a link to it may go into ``rec``'s text,
+    else None (D-064 L2). A link may go in once the target is public, or when
+    it goes public at or before ``rec`` does, so the link works from the
+    moment ``rec`` is seen. An undated ``rec`` links only to public videos."""
+    if not target or not target.get("video_id"):
+        return None
+    if display_state(target, now) == "live":
+        return target["video_id"]
+    theirs = parse_instant(target.get("publish_at"))
+    mine = parse_instant(rec.get("publish_at"))
+    if theirs is not None and mine is not None and theirs <= mine:
+        return target["video_id"]
+    return None
+
+
+def fill_placeholders(text, rec, targets, now):
+    """``(text, unresolved)``: each known placeholder whose target may be
+    linked (:func:`linkable_id`) replaced by ``https://youtu.be/<id>``.
+    ``unresolved`` lists the placeholders left, known or not, in order."""
     if not text or LINK_MARK not in text:
         return text, []
     mine = targets.get(rec.get("series_key")) or {}
 
     def one(m):
         if m.group(1) == "FULL VIDEO":
-            vid = mine.get(PART_FULL)
+            target = mine.get(PART_FULL)
         elif m.group(1) == "NEXT PART":
             part = rec.get("part")
-            vid = mine.get(part + 1) if isinstance(part, int) else None
+            target = mine.get(part + 1) if isinstance(part, int) else None
         else:
-            vid = mine.get(int(m.group(2)))
+            target = mine.get(int(m.group(2)))
+        vid = linkable_id(target, rec, now)
         return "https://youtu.be/%s" % vid if vid else m.group(0)
     filled = LINK_RE.sub(one, text)
     left = re.findall(r"\[LINK[^\]\n]*\]?", filled)
@@ -1177,11 +1194,32 @@ def slot_time(day, cfg, index):
             + timedelta(hours=index))
 
 
-def held_days(state, tz):
-    """How many slots each local day already holds: every dated item in any
-    state, plus a video that went live with no date on its upload day."""
+#: Playbook v3.3 s3 (D-064, DEC-128): one video a day *per format*. A long
+#: video (a series' full story) posts on top of the day's Short, in its own
+#: one-a-day lane, at the same ``publish_time``; it never blocks, fills or
+#: bumps a Short's day.
+FORMAT_SHORT = "short"
+FORMAT_LONG = "long"
+
+
+def item_format(rec):
+    """``"long"`` for a series' full story (``part == "full"``, the item the
+    parts' related video and ``[LINK FULL VIDEO]`` point at), else ``"short"``."""
+    return FORMAT_LONG if rec.get("part") == PART_FULL else FORMAT_SHORT
+
+
+def is_long(rec):
+    return item_format(rec) == FORMAT_LONG
+
+
+def held_days(state, tz, lane=FORMAT_SHORT):
+    """How many slots each local day already holds in ``lane``: every dated
+    item of that format in any state, plus a video that went live with no
+    date on its upload day."""
     held = Counter()
     for rec in state["items"].values():
+        if item_format(rec) != lane:
+            continue
         when = parse_instant(rec.get("publish_at"))
         if when is None and rec.get("status") == UPLOADED:
             when = parse_instant(rec.get("uploaded_at"))
@@ -1252,16 +1290,50 @@ def assign_dates(state, cfg, now):
     each gets the next day with a free slot whose time is at least 15 minutes
     ahead. Days already held, by a video or by a hold (R14), are not used;
     existing dates never change.
-    Returns ``[(item_id, publish_at)]`` and updates ``state`` in place."""
-    held = held_days(state, cfg.tz)
-    holds = held_dates(state)
-    taken = {parse_instant(r.get("publish_at")) for r in state["items"].values()
-             if r.get("publish_at")}
+    Returns ``[(item_id, publish_at)]`` and updates ``state`` in place.
+
+    Shorts and long videos are dated in separate lanes (D-064): a Short only
+    counts Shorts, and a long video takes the first day, on or after its
+    series' Part 1 day, with no long video, at ``publish_time``. Holds are
+    for Shorts; a long video ignores them."""
     todo = sorted((i for i, r in state["items"].items()
                    if r.get("status") == QUEUED and not r.get("publish_at")
                    and not priority_pending(r) and not date_pending(r)
                    and not posting_pending(r) and not lead_pending(r, cfg)),
                   key=_prefix_key(cfg.item_prefix))
+    shorts = [i for i in todo if not is_long(state["items"][i])]
+    assigned = _assign_shorts(state, cfg, now, shorts)
+    assigned += _assign_long(state, cfg, now, [i for i in todo if i not in shorts])
+    return assigned
+
+
+def _assign_long(state, cfg, now, todo):
+    """:func:`assign_dates` for long videos: one a day, first slot time."""
+    assigned = []
+    taken = held_days(state, cfg.tz, FORMAT_LONG)
+    today = now.astimezone(cfg.tz).date()
+    for item_id in todo:
+        rec = state["items"][item_id]
+        day = max([today] + [parse_instant(r["publish_at"]).astimezone(cfg.tz).date()
+                             for r in state["items"].values()
+                             if r.get("series_key") == rec.get("series_key")
+                             and r.get("part") == 1 and r.get("status") != RETIRED
+                             and r.get("publish_at")])
+        while taken[day] or slot_time(day, cfg, 0) - now < PUBLISH_AT_MIN_LEAD:
+            day += timedelta(days=1)
+        taken[day] += 1
+        rec["publish_at"] = utc_z(slot_time(day, cfg, 0))
+        rec["updated_at"] = utc_z(now)
+        assigned.append((item_id, rec["publish_at"]))
+    return assigned
+
+
+def _assign_shorts(state, cfg, now, todo):
+    """:func:`assign_dates` for Shorts."""
+    held = held_days(state, cfg.tz)
+    holds = held_dates(state)
+    taken = {parse_instant(r.get("publish_at")) for r in state["items"].values()
+             if r.get("publish_at") and not is_long(r)}
     assigned = []
     day = now.astimezone(cfg.tz).date()
 
@@ -1782,6 +1854,10 @@ def merge_item(existing, new, now):
     if existing.get(TITLE_OVERRIDE):
         # R14: a title set with youtube-title wins over every other source.
         rec["title"] = existing[TITLE_OVERRIDE]
+    if existing.get(DESCRIPTION_OVERRIDE):
+        # D-064 L3: so does a description set with youtube-description (the
+        # stored text, with any links or footer added since).
+        rec["description"] = existing.get("description")
     if all(rec.get(k) == existing.get(k) for k in _COMPARED + ("attempt_started_at", "error")):
         return "unchanged", existing, note
     rec["updated_at"] = utc_z(now)
@@ -2213,6 +2289,10 @@ def cutover(profile, dry_run=False, now=None, out=print):
 #: R14: the title set with ``youtube-title``. It wins over youtube.md and
 #: video-publisher on every later intake, import, upload and view.
 TITLE_OVERRIDE = "title_override"
+#: D-064 L3: the description set with ``youtube-description``, verbatim. From
+#: then on the stored ``description`` starts from it, not from youtube.md or
+#: video-publisher; links, the footer and the 3-hour guard still work on it.
+DESCRIPTION_OVERRIDE = "description_override"
 
 
 def display_title(rec):
@@ -2381,7 +2461,7 @@ def upload_item(profile, cfg, state, ledger, item_id, service, api, now, out):
     # R11: placeholders whose target YouTube already has are filled; the
     # rest go up as they are (the video is private) and are recorded, for
     # fill_links or the 3-hour guard (DEC-091(3)).
-    filled, left = fill_placeholders(rec.get("description"), rec, link_targets(state))
+    filled, left = fill_placeholders(rec.get("description"), rec, link_targets(state), now)
     # R21 (DEC-114): the profile's footer, unless it would pass YouTube's limit.
     footer = footer_for(item_id, cfg)
     if footer:

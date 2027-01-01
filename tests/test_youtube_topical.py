@@ -231,7 +231,10 @@ def test_a_bump_through_a_series_block_keeps_its_parts_consecutive(env):
     series_days = [yt.parse_instant(final[i]).astimezone(PT).date() for i in
                    ("TH-011-tos-1-p", "TH-012-tos-2-p", "TH-013-tos-3-p",
                     "TH-020-tos-full-story")]
-    assert series_days == [d(12, 15), d(12, 16), d(12, 17), d(12, 18)]
+    # D-064: the full story is a long video, outside the Shorts' cascade. It
+    # keeps Dec 17, and part 3 lands on that day beside it.
+    assert series_days == [d(12, 15), d(12, 16), d(12, 17), d(12, 17)]
+    assert "TH-020-tos-full-story" not in [m[0] for m in moves]
     assert final["TH-001-before"] == noon(12, 13)
 
 
@@ -512,7 +515,8 @@ def test_a_topical_video_keeps_its_date_through_a_replan(env, moved):
 
 
 def test_fill_links_runs_for_the_new_video(env, moved, media):
-    full = item("TH-020-tos-full-story", noon(12, 20), series_key="tos", part="full",
+    # The full story goes public the day the part is bumped onto (D-064 L2).
+    full = item("TH-020-tos-full-story", noon(12, 13), series_key="tos", part="full",
                 description="Full story.")
     part = topical("TH-021-tos-1-p", media_path=media, series_key="tos", part=1, part_total=1,
                    series_name="Terms", description="Watch it all: [LINK FULL VIDEO]")

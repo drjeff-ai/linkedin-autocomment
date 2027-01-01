@@ -478,7 +478,7 @@ def test_youtube_links_fills_a_placeholder_and_keeps_the_footer(env):
     with_footer_cfg(env)
     part1 = item("CO-001-a", noon(12, 20), series_key="tos", part=1, series_name="S",
                  description="One.\nAll: [LINK FULL VIDEO]\n\n" + footer_of("CO-001-a"))
-    full = item("CO-002-full", noon(12, 21), series_key="tos", part=yt.PART_FULL,
+    full = item("CO-002-full", noon(12, 20), series_key="tos", part=yt.PART_FULL,
                 series_name="S", description="Full.")
     seed([part1, full])
     api = live_server(env, [part1, full])

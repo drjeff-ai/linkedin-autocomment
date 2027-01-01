@@ -72,6 +72,10 @@ and the channel's publisher lock; none is run by any task or drain:
     youtube-title     --profile P --item ID --title TEXT [--dry-run]
                       change one video's title, verbatim; it wins over
                       youtube.md from then on
+    youtube-description --profile P --item ID --file F [--dry-run]
+                      replace one video's description with the UTF-8 file's
+                      text, verbatim (D-064); it wins over youtube.md from
+                      then on, and links, footer and guard still apply
     youtube-footer    --profile P [--dry-run]
                       add the profile's description_footer to every video on
                       YouTube that lacks it, oldest first (R21, DEC-114); a
@@ -336,6 +340,12 @@ def _youtube_plan_command(ap, args, name, out=print):
     if name == "retire":
         code, _s = yplan.retire(args.profile, args.item, dry_run=args.dry_run, out=out)
         return code
+    if name == "description":
+        if not args.file:
+            ap.error("youtube-description needs --file")
+        code, _s = yplan.set_description(args.profile, args.item, args.file,
+                                         dry_run=args.dry_run, out=out)
+        return code
     if not args.title:
         ap.error("youtube-title needs --title")
     code, _s = yplan.set_title(args.profile, args.item, args.title, dry_run=args.dry_run,
@@ -376,7 +386,7 @@ def main():
         "youtube-cutover", "youtube-thumbnails", "youtube-discover", "youtube-watch",
         "youtube-series", "youtube-replan", "youtube-retime", "youtube-links", "youtube-playlists",
         "youtube-move", "youtube-hold", "youtube-unhold", "youtube-retire",
-        "youtube-title", "youtube-apply-plan", "youtube-footer",
+        "youtube-title", "youtube-description", "youtube-apply-plan", "youtube-footer",
         "youtube-grow", "youtube-find",
         "youtube-draft", "youtube-engage", "youtube-morning", "instagram-from-youtube",
         "social-mirror"])
@@ -458,6 +468,9 @@ def main():
                     help="youtube-hold: what the held day is for")
     ap.add_argument("--plan", default=None, metavar="F.json",
                     help="youtube-apply-plan: the plan file")
+    ap.add_argument("--file", default=None, metavar="F",
+                    help="youtube-description: the UTF-8 file holding the new "
+                         "description, used verbatim")
     ap.add_argument("--window", default=None, metavar="NAME",
                     help="topical-post: the time window (morning, afternoon, "
                          "late_afternoon, evening, night)")
@@ -534,7 +547,7 @@ def main():
         if name == "footer":
             code, _s = yplan.backfill_footer(args.profile, dry_run=args.dry_run, out=out)
             return code
-        if name in ("hold", "unhold", "retire", "title", "apply-plan"):
+        if name in ("hold", "unhold", "retire", "title", "description", "apply-plan"):
             return _youtube_plan_command(ap, args, name, out=out)
         if name == "schedule":
             # R12: `Priority:` lines first, so a topical video is dated and
