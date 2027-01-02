@@ -304,6 +304,20 @@ listing structure. Loosening either half of the rule reintroduces false
 positives. If you change it, re-run the calibration against `COMMENTED` +
 `GENERATED` before shipping.
 
+**D-066 (DEC-135, DEC-136) added a one-signal rule beside it.** `is_job_post`
+files a post as `job_card` on ONE strong signal (`job title:`, `pay:`, a pay
+rate, `#hiring`, `we're hiring`, `apply here`, `required qualifications`, a
+fielded `Role:` line, "looking for a <role> to join", ...); `hiring` alone still
+is not one, so "cautious on hiring" news passes. `is_self_intro` files
+self-introductions and milestones (`happy to share`, `new role`, `certificate`,
+`open to work`, ...) as `self_intro`. Both run in `classify_ad`, before any
+scoring or LLM call. The conversational hiring posts the two-signal rule was
+calibrated to keep are now filtered on purpose: a hiring post is a skip.
+`job_card`, `ad` and `self_intro` are **sticky** (`STICKY_FILTER_REASONS`): a
+re-scrape never returns them to NEW; `restore()` still can. Calibration set:
+`tests/fixtures/engagement/linkedin_dec29_30.json` (8 job posts caught, 9 good
+posts pass).
+
 ### 1.8 Load-bearing gotchas
 
 - **The rendered DOM is the contract, not the HTTP response.** Three fixes
@@ -489,9 +503,19 @@ YouTube items from `tests/test_youtube_channel.py`'s fixture state.*
 ## 3. Scraper — `post_finder.py` _(sketch)_
 
 Selenium against the logged-in feed. Per post: extract author/text/URL/engagement
-→ `classify_ad` (promoted → blocklist → job card → recruiter ad → company
-self-promotion) → relevance scoring against tiered AI keyword sets from the
-profile config → `should_engage`.
+and, from the card's header lines, the relative time and the author headline
+(`parse_card_header`) → `classify_ad` (promoted → blocklist → job card →
+recruiter ad / one-signal job post → self-intro → company self-promotion) →
+age check (older than `MAX_POST_AGE_HOURS` = 96 → `TRASH(too_old)`; an unknown
+age is kept and counted in the scan log) → relevance scoring against tiered AI
+keyword sets from the profile config, matched as **whole words and phrases**
+(`has_term`; "ai" does not score "email") → `should_engage`.
+
+The store record carries `likes`, `comments`, `author_headline`,
+`posted_age_hours` and an estimated `posted_at` (D-066 Q1.6); the generate
+input (`dashboard._write_lifecycle_input`) passes them on, with the age
+recomputed from `posted_at`. Old records lack them and the evaluator reads
+"unknown", never 0.
 
 Dual-writes `ai_posts_<ts>.json` and the store, mapping each outcome to a
 lifecycle state: ad/job → `TRASH(ad|job_card)`, `!should_engage` →
@@ -514,6 +538,30 @@ is the advanced path.
 `evaluate_post_quality` → require a URL → sort by conversation potential +
 authenticity. Scores are advisory (used for ranking and style), **not** hard
 gates.
+
+**Profiles with a register (today `jeff`, D-066) work differently.**
+`linkedin_register.py` holds the strategist's
+`content/engagement/linkedin-register-jeff.md` verbatim (golden:
+`tests/test_linkedin_register_golden.py`). The evaluator is the register's,
+JSON mode at temperature 0.2, and its gate decides (verdict engage, fit ≥ 6,
+substance ≥ 6, a hook). A gate skip is `TRASH(evaluator_rejected)` with the
+evaluator's `skip_reason` on the record; an API or JSON error is
+`TRASH(evaluator_error)`, never an engage. Passing posts are drafted highest
+fit + substance + conversation_potential first. The prompt is built only from
+the register (system voice, `HOOK:`, the approach instruction, a length
+bucket, the numbered rules, one tone example); the old style table, persona and
+topic blocks are not rendered. Validators add the register's banned words and
+patterns and a 60-word cap to the existing dash, tag-question and
+first-person-plural checks. The register applies when the generator holds
+`platform_policy.LINKEDIN_POLICY` and the profile is in
+`linkedin_register.PROFILES`; no platform id is compared.
+
+**No fallback draft, any profile or platform (D-066 Q2.3).** If none of 3
+attempts passes the validators and the relevance check, `generate_comment`
+returns None and keeps the last attempt in `last_failed_attempt`; the caller
+moves the post to `TRASH(generation_failed)` with that attempt in
+`comment_meta`. An API error is not a generation failure and leaves the post
+NEW.
 
 Every turn-down — cheap pre-filter or LLM verdict — is written back as
 `TRASH(evaluator_rejected)`. Accepted comments go through style/persona rules
@@ -2872,6 +2920,100 @@ TRASH with `youtube_no_content` (not an auto reason, so a re-find leaves it and
 a person can restore it). The run line counts `skipped_no_content=N` and logs
 each key with its title. `--redraft` of such a key trashes it instead of
 replacing its draft. Top comments do not count as content.
+
+**Selection gate (D-066 Q3, DEC-135).** Before drafting, video candidates
+(kind `video` only; replies, pinned comments and `--redraft` are not gated) go
+through `youtube_selection.py`, a verbatim copy of the strategist's
+`youtube-selection.md` (golden: `tests/test_youtube_selection_golden.py` over
+the byte copy in `tests/fixtures/engagement/`). `draft` takes the NEW videos
+of creators with no draft waiting, newest first (`gate_candidates`), and only
+when the run has a video slot. Per candidate (`run_gate`): a stored pass
+(`youtube.gate.passed`) is reused without a call; no content is trashed as
+above; `videos.list part=snippet,contentDetails,statistics` (1 unit per 50 ids,
+charged first) stores `duration`, `views` and, when Google states them,
+`default_language` / `default_audio_language` on the record; the language is
+the declared one (`defaultLanguage`, then `defaultAudioLanguage`, any `en`
+code is English), else non-English when over 30% of the title's and
+description's letters are outside Latin script. A non-English video goes to
+TRASH `youtube_gate` with `skip_reason` `language` before any OpenAI call.
+Then the top comments (1 unit, reused by the draft) and the evaluator
+(`AuthenticCommentGenerator.evaluate_youtube_video`: gpt-4o-mini, JSON mode,
+temperature 0.2, `brand_description` by brand: the default register is
+topfive, a named register is its own brand). `evaluator_gate` passes only
+verdict `engage`, fit >= 7, substance >= 5 and a hook; anything else, an
+evaluator error included, is TRASH `youtube_gate` with the evaluator's
+`skip_reason` (or `evaluator_error`, or the failed condition). `youtube_gate`
+is not an auto reason, like `youtube_no_content`. At most
+`youtube_selection.MAX_EVALUATIONS` (40) evaluator calls a run; after three
+errors in a row the gate stops; the rest stay NEW. A video `videos.list` does
+not return stays NEW. Among passes, `_pick_videos(rank=...)` orders by
+published in the last 48 hours first, then fit + substance; one per creator
+and the collab minimum (DEC-089) still hold. Growth's two searches send
+`relevanceLanguage=en`.
+
+**YouTube prompts render only the register (D-066 Q3.5).** For platform
+YouTube, `create_authentic_comment_prompt` renders no profile persona block
+(`_build_persona_block`, with its "Aim for roughly" line), no topic block
+(`platform_policy.on_topic_rules`) and no LinkedIn style-table example. The
+one "Example of natural comment" is a `youtube_selection.STYLE_EXAMPLES`
+line for a topfive video comment, else a line of the register's own
+`short_examples` (other brands, and every own-video reply). The gate's hook
+is a `HOOK: ...` line after it; replies carry none. LinkedIn and X render as
+before.
+
+*Verification anchor (11, Q3): 2027-01-01, branch `q1-comment-quality`;
+`tests/test_youtube_selection.py` covers the language check both ways
+(declared and script, the 30% edge) and the non-English skip with no
+evaluator, top-comment or generator call; the gate passing and failing on each
+condition; an evaluator error as a skip, three in a row stopping the gate; at
+most 40 evaluated, newest first; `videos.list` charged at 1 unit, batched 50
+and 10, its fields stored; the 48-hour order, one per creator and the collab
+minimum under the rank; the real evaluator's model, temperature, JSON mode
+and verbatim messages, and every error a skip; and teratomahouse, otter,
+benchwarmer, topfive and reply prompts holding no persona, topic block or
+LinkedIn example, with the hook reaching the generation prompt.*
+
+**Re-checks and the engage report (D-066 Q4).** The verify right after the
+insert reads the listing milliseconds after the write, and about 95% of
+comments came back `posted_held`, own-video pinned comments included, which no
+creator can hold: held at post is mostly read-after-write lag, not
+moderation. So after the posting part, inside the same lock, the engage run
+calls `recheck_posted`: every ledger entry with outcome `posted_visible` or
+`posted_held` and a comment id is read back by id once at 24 h and once at
+72 h (`recheck_due`; an entry already past 72 h gets only the 72 h check,
+and `age_h` records the real age). `comments.list id=` (up to 50 ids, 1 unit)
+and, for top-level comments, `commentThreads.list id=` for the reply count (1
+unit), each charged through `_Google` first; at most 100 ids a run
+(`RECHECK_MAX_IDS`). Visibility: not returned is `false` (`not_returned`);
+Google's `moderationStatus` (filled only on our own videos) decides when
+present (`published` is `true`; `heldForReview`, `likelySpam`, `rejected` are
+`false`); without it (others' videos) the public listing decides: the video's
+threads newest first, at most 3 pages, `false` once a page reaches threads
+older than our comment, `null` when the 3 pages cannot tell; a reply reads
+one page of its parent's replies. At most 20 comments a run need a listing
+(`RECHECK_MAX_LISTINGS`); the rest wait. Recorded on the entry as
+`checks.24h` / `checks.72h` = `{at, age_h, visible, why, like_count,
+reply_count}`; `null` is unknown, never zero; entries without `checks` read
+as not checked. A dry run prints `WOULD RECHECK` and makes no call. An API
+error or refusal stops the step, records nothing for the failed batch (due
+again next run), prints `RECHECK FAILED`, sets `summary.recheck.error` and
+turns an OK exit into `EXIT_ERROR`; the posting part is already saved. A run
+with nothing due makes no re-check call. `engage-report --profile P [--days
+14]` (`engage_report`, `report_data`) prints per Pacific ISO week and kind
+(video, reply, pinned): posted, held at post, visible at 24 h and 72 h (yes,
+no, unknown), likes and replies from the latest check (with the unknown
+count), the top 5 by likes + replies (text, video title), and the gate's
+`skip_reason` counts from `TRASH(youtube_gate)` records. It reads the ledger
+and the store JSON directly: no API, no lock, no write.
+
+*Verification anchor (11, Q4): 2027-01-01, branch `q1-comment-quality`;
+`tests/test_youtube_rechecks.py` covers the 24 h / 72 h schedule (not before
+24 h, each once, past 72 h the 72 h only), 51 ids in 2 calls and 100 a run,
+1 unit per call on the quota and paid-call ledgers, visibility true and false
+from the moderation status, from the listing and from a parent's replies,
+an undecidable listing as unknown, the dry run with no call and no write, an
+API error and a quota refusal reported without undoing the post, and the
+report's totals and read-only run.*
 
 *Verification anchor (11, R5): 2026-11-30, branch `r5-sponsor-strip-skip`;
 `tests/test_youtube_sponsor_strip.py` drops one line per pattern, keeps a

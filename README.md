@@ -453,7 +453,14 @@ for the counts.** Files on disk are derived output, never state.
 - `youtube-engage --profile <p> [--dry-run]`, or the tab's Post button, posts at
   most one approved comment, within the pacing rules (10 a day on others' videos,
   20 replies a day, 08:00-21:00 Pacific, a 15-45 minute gap, one per creator per
-  day), or says when the next one is allowed.
+  day), or says when the next one is allowed. After that it reads back, by id,
+  each comment posted 24 h and 72 h ago (once each, at most 100 a run, 1 quota
+  unit per 50) and records whether it is publicly visible, its likes and its
+  replies on the ledger entry.
+- `engage-report --profile <p> [--days 14]` prints, per week and kind (video,
+  reply, pinned), what was posted, how many were visible at 24 h and 72 h,
+  likes, replies, the top 5 comments and the selection gate's skip reasons.
+  Read only: no API call, nothing written. "unknown" means not checked yet.
 - On a schedule (Y2-S): `youtube-morning --profile <p> [--dry-run]` runs growth,
   then find, then drafts up to 12 videos (one per creator) minus the drafts
   still waiting for approval (approved ones do not count), and up to 5

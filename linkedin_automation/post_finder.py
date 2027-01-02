@@ -13,7 +13,7 @@ import random
 import hashlib
 import subprocess
 import requests
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import List, Optional, Tuple, Set
 from dataclasses import dataclass, field, asdict
 from enum import Enum
@@ -61,6 +61,10 @@ class LinkedInPost:
     relevance_score: int = 0
     quality: PostQuality = PostQuality.SKIP
     post_type: str = ""  # discussion, career, announcement, etc.
+    # D-066: the card's relative time ("3h", "2d") in hours, None when the card
+    # showed none; and the author headline line when the card shows one.
+    posted_age_hours: Optional[float] = None
+    author_headline: str = ""
     extracted_at: str = field(default_factory=lambda: datetime.now().isoformat())
     keywords_matched: List[str] = field(default_factory=list)
     
@@ -167,6 +171,133 @@ def is_recruiter_job_ad(text: str) -> bool:
     return signals >= RECRUITER_LISTING_THRESHOLD
 
 
+def term_pattern(term: str) -> str:
+    """Regex for ``term`` as a whole word or phrase (D-066 Q1.1).
+
+    The edges are ``(?<!\\w)`` / ``(?!\\w)`` rather than ``\\b``: they behave as
+    ``\\b`` for a term that starts and ends with a letter, and stay correct for
+    terms that start or end with punctuation (``#opentowork``, ``a.i.``), where
+    ``\\b`` would demand a letter next to the ``#`` or ``.``. So "ai" no longer
+    scores "email" and "unity" no longer scores "opportunity".
+    """
+    return r"(?<!\w)" + re.escape(term.lower()) + r"(?!\w)"
+
+
+def has_term(term: str, text_lower: str) -> bool:
+    """True when ``term`` occurs in ``text_lower`` as a whole word or phrase."""
+    return re.search(term_pattern(term), text_lower) is not None
+
+
+# ─── Job posts (D-066 Q1.2) ───────────────────────────────────────────────────
+# ONE strong signal marks a job post; no hiring headline is needed. These are
+# the dispatch's patterns, plus two its Dec 29-30 test set needed (DEC-136): a
+# "looking for a <role> to join" post, and a fielded "Role:" line.
+JOB_POST_PATTERNS = (
+    r"\bjob title\s*:",
+    r"\bposition\s*:",
+    r"\bopenings?\s*:",
+    r"\bpay\s*:",
+    r"\$\s?\d[\d,]*(?:\s*[-–]\s*\$?\s?\d[\d,]*)?\s*(?:/|per\s)(?:hr|hour|year|yr|annum)",
+    r"#hiring\w*",
+    r"#jobs?\b",
+    r"\bsend (?:me )?your (?:updated )?(?:resume|cv)",
+    r"\bshare your (?:resume|cv)",
+    r"\bapply (?:here|now|at|link|via)",
+    r"\bi am looking for (?:a |an )?[\w /]*(?:engineer|analyst|developer|scientist|designer|manager|specialist|consultant)",
+    r"\bwe(?:'|’)?re hiring",
+    r"\brequired qualifications",
+    r"\bpreferred qualifications",
+    r"\bcontract\b.*\bmonths?\b",
+    r"\blocal (?:dl|candidates)",
+    r"\bvisa\b.*\b(?:h1b|gc|usc)\b",
+    r"\blooking for (?:a |an )?[\w ,/-]{0,60}?\b(?:engineer|analyst|developer|scientist|designer|manager|specialist|consultant)s? to join\b",
+    r"(?m)^\s*role\s*:",
+)
+
+# Self-introduction and milestone posts (D-066 Q1.3): trash reason self_intro.
+SELF_INTRO_PATTERNS = (
+    r"\bhappy to share",
+    r"\bexcited to announce (?:that )?i\b",
+    r"\bi(?:'|’)m happy to share",
+    r"\bstarted a new position",
+    r"\bnew role\b",
+    r"\bwork anniversary",
+    r"\bi(?:'|’)ve (?:completed|earned|passed)",
+    r"\bcertificate\b",
+    r"\bcertification\b",
+    r"\ba little (?:digital )?introduction to (?:what i do|me)",
+    r"\bopen to work\b",
+)
+
+# classify_ad's reason string for a self-intro; post_store maps it to self_intro.
+SELF_INTRO_AD_REASON = "self-intro/milestone"
+
+# Posts older than this many hours are trashed as too_old (D-066 Q1.5).
+MAX_POST_AGE_HOURS = 96
+
+
+def _has_listing_signal(low: str) -> bool:
+    """Any of the recruiter listing signals (the fielded job-ad shape)."""
+    return (any(s in low for s in RECRUITER_LISTING_SIGNALS)
+            or any(re.search(p, low) for p in RECRUITER_LISTING_PATTERNS))
+
+
+def is_job_post(text: str) -> bool:
+    """True when ``text`` carries one strong job-post signal (D-066 Q1.2).
+
+    Runs beside ``is_recruiter_job_ad`` (kept as it was). ``hiring`` alone is
+    not a signal, because industry news says "cautious on hiring"; ``hiring``
+    with any listing signal is.
+    """
+    low = (text or "").lower()
+    if any(re.search(p, low, re.DOTALL) for p in JOB_POST_PATTERNS):
+        return True
+    return bool(re.search(r"\bhiring\b", low)) and _has_listing_signal(low)
+
+
+def is_self_intro(text: str) -> bool:
+    """True for a self-introduction or milestone post (D-066 Q1.3)."""
+    low = (text or "").lower()
+    return any(re.search(p, low) for p in SELF_INTRO_PATTERNS)
+
+
+# A feed card's relative time line reads "16h •", "2d • Edited •", "now •".
+# Derived from the June 28 2026 feed capture (feed_dump.html), where the line
+# sits right after the author's headline line (or the name when there is none).
+_AGE_LINE_RE = re.compile(
+    r"^(?:(\d+)\s*(mo|yr|y|m|h|d|w)|(now))\b\s*(?:[•·]|$)(?:\s*edited\b)?",
+    re.IGNORECASE)
+_AGE_HOURS = {"m": 1 / 60, "h": 1, "d": 24, "w": 24 * 7, "mo": 24 * 30,
+              "y": 24 * 365, "yr": 24 * 365}
+_HEADER_LINES = 15
+
+
+def parse_card_header(card_text: str, author_name: str = "") -> Tuple[Optional[float], str]:
+    """Return ``(posted_age_hours, author_headline)`` from a feed card's text.
+
+    Age is None when no relative-time line is found in the card's first lines
+    (the caller keeps such posts and counts them). The headline is the line just
+    before the time line when it is not the author's name or a badge line.
+    """
+    lines = [ln.strip() for ln in (card_text or "").split("\n")][:_HEADER_LINES]
+    lines = [ln for ln in lines if ln]
+    for i, line in enumerate(lines):
+        m = _AGE_LINE_RE.match(line)
+        if not m:
+            continue
+        hours = 0.0 if m.group(3) else int(m.group(1)) * _AGE_HOURS[m.group(2).lower()]
+        headline = ""
+        if i > 0:
+            prev = lines[i - 1]
+            name = (author_name or "").strip().lower()
+            if (prev.lower() != name and not prev.startswith(("•", "·"))
+                    and prev.lower() not in ("feed post", "promoted")
+                    and not (name and prev.lower().startswith(name))):
+                headline = prev
+        return float(hours), headline
+    return None, ""
+
+
 def _is_company_author(author_profile_url: str) -> bool:
     """True when the actor is a company Page (a /company/ link, not a /in/ member)."""
     url = (author_profile_url or "").lower()
@@ -208,7 +339,7 @@ def classify_ad(author_name: str, text: str, author_profile_url: str,
         if pat in low:
             return "job/recommendation card"
     # Member-authored recruiter ads (headline + job-listing structure).
-    if is_recruiter_job_ad(text):
+    if is_recruiter_job_ad(text) or is_job_post(text):
         return "job/recommendation card"
     stripped = low.lstrip()
     if name_low == "unknown" and (
@@ -217,6 +348,9 @@ def classify_ad(author_name: str, text: str, author_profile_url: str,
         or "followed by" in low
     ):
         return "recommendation card"
+    # Self-introductions and milestones (D-066 Q1.3).
+    if is_self_intro(text):
+        return SELF_INTRO_AD_REASON
 
     # 4. Company product marketing. Score self-promotion signals; flag at >= 2 so
     #    a single incidental phrase can't filter a legitimate company post about
@@ -337,31 +471,31 @@ class ContentAnalyzer:
         text_lower = text.lower()
         
         # Check for career/personal posts first (to filter out)
-        career_count = sum(1 for indicator in self.career_indicators 
-                          if indicator in text_lower)
+        career_count = sum(1 for indicator in self.career_indicators
+                          if has_term(indicator, text_lower))
         if career_count >= 2:
             return "career"
         
         # Check for spam
-        spam_count = sum(1 for indicator in self.spam_indicators 
-                        if indicator in text_lower)
+        spam_count = sum(1 for indicator in self.spam_indicators
+                        if has_term(indicator, text_lower))
         if spam_count >= 2:
             return "spam"
         
         # Check for discussion posts (what we want)
-        discussion_count = sum(1 for indicator in self.discussion_indicators 
-                             if indicator in text_lower)
+        discussion_count = sum(1 for indicator in self.discussion_indicators
+                             if has_term(indicator, text_lower))
         if discussion_count >= 1:
             return "discussion"
         
         # Check for thought leadership
-        quality_count = sum(1 for indicator in self.quality_indicators 
-                          if indicator in text_lower)
+        quality_count = sum(1 for indicator in self.quality_indicators
+                          if has_term(indicator, text_lower))
         if quality_count >= 1:
             return "thought_leadership"
         
         # Check if it's an announcement
-        if any(phrase in text_lower for phrase in [
+        if any(has_term(phrase, text_lower) for phrase in [
             'announcing', 'launched', 'released', 'introducing', 'new feature'
         ]):
             return "announcement"
@@ -405,18 +539,20 @@ class ContentAnalyzer:
         score = 0
         
         # Check AI discussion keywords
-        for keyword in self.ai_discussion_keywords['tier1']:
-            if keyword in text_lower:
+        # Whole words and phrases only (D-066 Q1.1). Sorted so keywords_found
+        # is deterministic (the tiers are sets).
+        for keyword in sorted(self.ai_discussion_keywords['tier1']):
+            if has_term(keyword, text_lower):
                 keywords_found.append(keyword)
                 score += 20
         
-        for keyword in self.ai_discussion_keywords['tier2']:
-            if keyword in text_lower:
+        for keyword in sorted(self.ai_discussion_keywords['tier2']):
+            if has_term(keyword, text_lower):
                 keywords_found.append(keyword)
                 score += 10
         
-        for keyword in self.ai_discussion_keywords['tier3']:
-            if keyword in text_lower:
+        for keyword in sorted(self.ai_discussion_keywords['tier3']):
+            if has_term(keyword, text_lower):
                 keywords_found.append(keyword)
                 score += 5
         
@@ -548,6 +684,15 @@ class LinkedInScraper:
         
         # Extract author info (improved)
         post.author_name, post.author_profile_url = self._extract_author_improved(element)
+
+        # Relative time and headline from the card's header lines (D-066 Q1.5).
+        try:
+            card_text = element.text or ""
+        except Exception:
+            self.logger.debug("Card text unavailable for the age line", exc_info=True)
+            card_text = ""
+        post.posted_age_hours, post.author_headline = parse_card_header(
+            card_text, post.author_name)
         
         # Extract text content
         post.text = self._extract_text(element)
@@ -1282,6 +1427,8 @@ class LinkedInAIPostFinder:
         self._scan_post_types = {}  # diagnostics: post_type -> count
         self._scan_qualities = {}   # diagnostics: quality -> count
         self._scan_ads = 0          # diagnostics: ads/job cards filtered out
+        self._scan_too_old = 0      # diagnostics: older than MAX_POST_AGE_HOURS
+        self._scan_age_unknown = 0  # diagnostics: no relative time on the card
 
         # Non-uniform session shape: take a longer break after a re-rolled number
         # of posts (e.g. 3-7) so the work-then-pause rhythm is never identical.
@@ -1357,18 +1504,28 @@ class LinkedInAIPostFinder:
                     # Keep it (as TRASH with a reason) instead of dropping it, so
                     # the Trash view can show what was filtered and why.
                     self.trashed.append({
-                        "post": {
-                            "url": post.url or "",
-                            "author_name": post.author_name,
-                            "text": post.text,
-                            "post_type": "",
-                            "relevance_score": 0,
-                        },
+                        "post": dict(self._store_record(post), post_type="",
+                                     relevance_score=0),
                         "reason": post_store.ad_reason_to_trash_reason(ad_reason),
                     })
                     self.logger.info(
                         f"  [scan] Skipped ({ad_reason}): {post.author_name or 'unknown'}"
                     )
+                    continue
+
+                # Post age (D-066 Q1.5): older than MAX_POST_AGE_HOURS goes to
+                # TRASH(too_old); an unknown age is kept and counted.
+                if post.posted_age_hours is None:
+                    self._scan_age_unknown += 1
+                elif post.posted_age_hours > MAX_POST_AGE_HOURS:
+                    self._scan_too_old += 1
+                    self.trashed.append({
+                        "post": self._store_record(post),
+                        "reason": post_store.REASON_TOO_OLD,
+                    })
+                    self.logger.info(
+                        f"  [scan] Skipped (too old, {post.posted_age_hours:.0f}h): "
+                        f"{post.author_name or 'unknown'}")
                     continue
 
                 # Analyze content
@@ -1487,6 +1644,27 @@ class LinkedInAIPostFinder:
         self.logger.info(f"  post_type distribution: {dict(sorted(self._scan_post_types.items()))}")
         self.logger.info(f"  quality distribution:   {dict(sorted(self._scan_qualities.items()))}")
         self.logger.info(f"  ads/job cards filtered: {self._scan_ads}")
+        self.logger.info(f"  too old (>{MAX_POST_AGE_HOURS}h) trashed: {self._scan_too_old}")
+        self.logger.info(f"  unknown post age (kept): {self._scan_age_unknown}")
+
+    @staticmethod
+    def _store_record(post: LinkedInPost) -> dict:
+        """The store's view of a scanned post, with the D-066 evaluator fields."""
+        rec = {
+            "url": post.url or "",
+            "author_name": post.author_name,
+            "text": post.text,
+            "post_type": post.post_type,
+            "relevance_score": post.relevance_score,
+            "likes": post.likes,
+            "comments": post.comments,
+            "author_headline": post.author_headline,
+            "posted_age_hours": post.posted_age_hours,
+        }
+        if post.posted_age_hours is not None:
+            seen = datetime.fromisoformat(post.extracted_at)
+            rec["posted_at"] = (seen - timedelta(hours=post.posted_age_hours)).isoformat()
+        return rec
 
     def save_results(self) -> str:
         """Save results to file"""
@@ -1543,13 +1721,7 @@ class LinkedInAIPostFinder:
             resolved = self.profile_name or pm.get_default_profile_name() or "default"
             store = post_store.PostStore(resolved)
             for post in self.posts:
-                rec = {
-                    "url": post.url or "",
-                    "author_name": post.author_name,
-                    "text": post.text,
-                    "post_type": post.post_type,
-                    "relevance_score": post.relevance_score,
-                }
+                rec = LinkedInAIPostFinder._store_record(post)
                 if not post.should_engage:
                     store.upsert_scraped(rec, status=post_store.TRASH,
                                          reason=post_store.REASON_LOW_QUALITY)

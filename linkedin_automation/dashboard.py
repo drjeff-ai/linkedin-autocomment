@@ -945,6 +945,15 @@ def get_comments(profile_name):
     })
 
 
+def _current_age_hours(record, now):
+    """A post's age now, from the finder's estimated ``posted_at``; else None."""
+    try:
+        posted = datetime.fromisoformat(record["posted_at"])
+    except (KeyError, TypeError, ValueError):
+        return None
+    return round(max(0.0, (now - posted).total_seconds() / 3600), 1)
+
+
 def _write_lifecycle_input(profile_name, records):
     """Serialize the store's NEW records to a generator-shaped input JSON file.
 
@@ -954,17 +963,27 @@ def _write_lifecycle_input(profile_name, records):
     no URL can't be commented on or posted, so it stays NEW.
     """
     quality_posts = []
+    now = datetime.now()
     for r in records:
         if not r.get("url"):
             continue
-        quality_posts.append({
+        post = {
             "url": r["url"],
             "text": r.get("text", ""),
             "author_name": r.get("author", ""),
             "relevance_score": r.get("relevance_score", 0),
             "post_type": r.get("category", ""),
             "should_engage": True,
-        })
+        }
+        # D-066 Q1.6: the evaluator's slots get the scraped values. A field an
+        # old record lacks is left out, and the evaluator reads it as unknown.
+        for f in ("likes", "comments", "author_headline"):
+            if r.get(f) is not None:
+                post[f] = r[f]
+        age = _current_age_hours(r, now)
+        if age is not None:
+            post["posted_age_hours"] = age
+        quality_posts.append(post)
     timeline_dir = pm.get_timeline_dir(profile_name)
     ts = datetime.now().strftime('%Y%m%d_%H%M%S')
     path = os.path.join(timeline_dir, f'lifecycle_new_{ts}.json')

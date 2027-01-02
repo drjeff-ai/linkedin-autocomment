@@ -113,6 +113,11 @@ class FakeApi:
         self.replies = {}
         self.top = {}
         self.titles = {}
+        #: video id -> videos.list details (D-066 Q3); absent ids get an
+        #: English default, ids in ``missing`` are not returned at all.
+        self.details = {}
+        self.missing = set()
+        self.detail_batches = []
         self.insert_error = None
         self.insert_id = "newCOMMENT1"
         self.listed_after_insert = True
@@ -197,6 +202,25 @@ class FakeApi:
         self.calls.append("videos.list")
         return {i: self.titles.get(i, "") for i in ids}
 
+    def video_details(self, service, ids):
+        self._check("videos.list")
+        self.calls.append("videos.list details")
+        assert len(ids) <= 50
+        self.detail_batches.append(list(ids))
+        return {i: dict(self.details.get(i, {"duration": "PT10M", "views": 1000}))
+                for i in ids if i not in self.missing}
+
+    def comments_by_id(self, service, ids):
+        # D-066 Q4 re-checks: a run may read back comments posted 24 h / 72 h ago.
+        self._check("comments.list")
+        self.calls.append("comments.list recheck")
+        return {}
+
+    def comment_threads_by_id(self, service, ids):
+        self._check("commentThreads.list")
+        self.calls.append("commentThreads.list recheck")
+        return {}
+
     def _insert(self, op, *args):
         self._check(op)
         if self.before_insert:
@@ -233,14 +257,32 @@ def thread(cid, author, days_ago, replies=(), video_id="ourVID1"):
                         for i, a in enumerate(replies)]}
 
 
+#: What FakeGenerator's selection gate answers by default: a pass (D-066 Q3).
+PASSING_EVALUATION = {"verdict": "engage", "skip_reason": "none", "fit": 8,
+                      "substance": 7, "hook": "the side by side at 4:10",
+                      "reason": "synthetic"}
+
+
 class FakeGenerator:
-    def __init__(self, profile, variant, text="the eval drift point is the useful bit"):
+    def __init__(self, profile, variant, text="the eval drift point is the useful bit",
+                 evaluation=None):
         self.variant = variant
         self.text = text
         self.posts = []
+        self.evaluations = []
+        self.gate_calls = []
+        self.evaluation = evaluation
+
+    def evaluate_youtube_video(self, fields, brand):
+        self.gate_calls.append((fields, brand))
+        ev = self.evaluation
+        if callable(ev):
+            ev = ev(fields, brand)
+        return dict(PASSING_EVALUATION if ev is None else ev)
 
     def generate_comment(self, post, evaluation):
         self.posts.append(post)
+        self.evaluations.append(evaluation)
         return {"comment": self.text, "style": "add_insight", "approach": "a",
                 "word_count": len(self.text.split()), "issues": []}
 
@@ -637,8 +679,10 @@ def test_one_comment_per_creator_per_day(env, ago, allowed):
 
 def test_one_comment_per_item(env):
     seed("vidNEW1")
-    ledger_with(live(NOW - timedelta(days=10), creator=CREATOR_B, key="vidNEW1",
-                     video_id="vidNEW1"))
+    old = live(NOW - timedelta(days=10), creator=CREATOR_B, key="vidNEW1",
+               video_id="vidNEW1")
+    old["checks"] = {"72h": {"visible": True}}   # re-checked already (D-066 Q4)
+    ledger_with(old)
     _c, summary, api = engage(env)
     assert inserted(api) == [] and api.calls == []
     assert any(ye.REFUSE_ITEM in r for r in summary["refusals"])

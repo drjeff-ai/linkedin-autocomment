@@ -87,11 +87,30 @@ REASON_MANUAL = "manual"
 # ``manual``, a re-scrape never puts it back; ``restore()`` returns it to
 # GENERATED with its draft.
 REASON_STALE = "stale"
+# D-066 reasons. ``self_intro``: a self-introduction or milestone post (Q1.3).
+# ``too_old``: the card said it was older than the finder's age limit (Q1.5).
+# ``evaluator_error``: the strict evaluator failed (API or JSON), so the post was
+# skipped, never engaged (Q1.7). ``generation_failed``: no draft passed the
+# validators in 3 tries; the last attempt is kept in ``comment_meta`` (Q2.3).
+REASON_SELF_INTRO = "self_intro"
+REASON_TOO_OLD = "too_old"
+REASON_EVALUATOR_ERROR = "evaluator_error"
+REASON_GENERATION_FAILED = "generation_failed"
 # Computed reasons. A TRASH record whose reason is in here adopts the freshly
 # computed status on a re-scrape; any other reason (``manual``, ``stale``) is
 # sticky. See ``_is_sticky_trash``.
 AUTO_REASONS = (REASON_AD, REASON_JOB, REASON_LOW_QUALITY, REASON_NO_URL,
-                REASON_EVALUATOR_REJECTED)
+                REASON_EVALUATOR_REJECTED, REASON_SELF_INTRO, REASON_TOO_OLD,
+                REASON_EVALUATOR_ERROR, REASON_GENERATION_FAILED)
+# Computed, but sticky all the same (D-066 Q1.4): a post filtered as a job post,
+# an ad or a self-intro never returns to NEW on a re-scrape, whatever the new
+# scrape computes. restore() still brings one back by hand.
+STICKY_FILTER_REASONS = (REASON_JOB, REASON_AD, REASON_SELF_INTRO)
+
+# Optional fields the finder carries for the strict evaluator (D-066 Q1.6).
+# Old records simply lack them and are read as missing.
+EVALUATOR_FIELDS = ("likes", "comments", "author_headline", "posted_age_hours",
+                    "posted_at")
 
 # Rank used so re-scrape / migration never downgrade a post we've acted on. A
 # higher rank "wins". Manual trash is handled separately (it is sticky).
@@ -302,6 +321,7 @@ class PostStore:
             "text": post.get("text") or norm["post_text"] or "",
             "category": post.get("post_type") or norm["category"] or "",
             "relevance_score": post.get("relevance_score", 0) or 0,
+            **{f: post[f] for f in EVALUATOR_FIELDS if post.get(f) is not None},
         }
 
     @staticmethod
@@ -314,7 +334,7 @@ class PostStore:
         """
         reason = rec.get("trash_reason")
         return (rec.get("status") == TRASH and reason is not None
-                and reason not in AUTO_REASONS)
+                and (reason in STICKY_FILTER_REASONS or reason not in AUTO_REASONS))
 
     # ── transitions ──────────────────────────────────────────────────────────
 
@@ -432,18 +452,42 @@ class PostStore:
             self.save()
         return True
 
-    def reject_by_evaluator(self, key_or_url: str, save: bool = False) -> bool:
+    def reject_by_evaluator(self, key_or_url: str, save: bool = False,
+                            reason: str = REASON_EVALUATOR_REJECTED,
+                            skip_reason: str = None) -> bool:
         """Move a NEW post → TRASH(evaluator_rejected) after the generator skips it.
 
         Only records still in NEW are touched, so a post that raced to
         GENERATED/COMMENTED, or one the user manually trashed, is never affected.
-        Returns True when a record actually moved.
+        ``reason`` is ``evaluator_error`` when the evaluator itself failed, and
+        ``skip_reason`` is the evaluator's own one (D-066 Q1.7), kept on the
+        record. Returns True when a record actually moved.
         """
         rec = self._resolve(key_or_url)
         if rec is None or rec.get("status") != NEW:
             return False
         rec["status"] = TRASH
-        rec["trash_reason"] = REASON_EVALUATOR_REJECTED
+        rec["trash_reason"] = reason
+        if skip_reason is not None:
+            rec["skip_reason"] = skip_reason
+        rec["updated_at"] = _now()
+        if save:
+            self.save()
+        return True
+
+    def mark_generation_failed(self, key_or_url: str, last_attempt: Dict = None,
+                               save: bool = False) -> bool:
+        """NEW → TRASH(generation_failed), keeping the last attempt (D-066 Q2.3).
+
+        No draft is stored as ``comment``: a failed attempt is never a draft.
+        Only a NEW record moves. Returns True when it did.
+        """
+        rec = self._resolve(key_or_url)
+        if rec is None or rec.get("status") != NEW:
+            return False
+        rec["status"] = TRASH
+        rec["trash_reason"] = REASON_GENERATION_FAILED
+        rec["comment_meta"] = {"last_attempt": last_attempt or {}}
         rec["updated_at"] = _now()
         if save:
             self.save()
@@ -746,11 +790,14 @@ def ad_reason_to_trash_reason(ad_reason: str) -> str:
 
     classify_ad returns strings like "promoted/sponsored", "blocklisted
     advertiser", "job/recommendation card", "recommendation card", "likely ad".
-    Job/recommendation cards become ``job_card``; everything else is ``ad``.
+    Job/recommendation cards become ``job_card``, self-intro/milestone posts
+    ``self_intro``; everything else is ``ad``.
     """
     low = (ad_reason or "").lower()
     if "job" in low or "recommendation" in low:
         return REASON_JOB
+    if "self-intro" in low:
+        return REASON_SELF_INTRO
     return REASON_AD
 
 

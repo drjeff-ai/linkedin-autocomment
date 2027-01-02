@@ -619,6 +619,18 @@ RECRUITER_ADS = [
 # Real posts this profile drafted or posted a comment on. Filtering these would
 # destroy genuine engagement, so they are the calibration floor.
 LEGITIMATE_POSTS = [
+    "TCS doubles down on AI: 8,900 deployment engineers. The company added 9,300 "
+    "employees during the quarter, even as much of the global IT industry remains "
+    "cautious on hiring.",
+    "Most people think LLMs think. They don't. Every response comes from prediction.",
+]
+
+# Conversational hiring posts this profile once engaged with. The recruiter-ad
+# heuristic still passes them (two signals needed), but since D-066 (DEC-135)
+# a hiring post is a skip: one strong signal ("we're hiring", "looking for a
+# <role> to join") or the self-intro "new role" now files them before the
+# evaluator.
+HIRING_POSTS_FILTERED_SINCE_D066 = [
     "I'm hiring for a new role at the intersection of quantitative research and "
     "machine learning. At CFM, we operate in a domain where data is non-stationary "
     "and the signal-to-noise ratio is brutal.",
@@ -626,12 +638,8 @@ LEGITIMATE_POSTS = [
     "across the company, but I'm spotlighting a few roles within the product org.",
     "❗️ We're hiring ❗️ Please like, comment, share for reach. Our lab automates "
     "distillation of small language models.",
-    "TCS doubles down on AI: 8,900 deployment engineers. The company added 9,300 "
-    "employees during the quarter, even as much of the global IT industry remains "
-    "cautious on hiring.",
     "We're Hiring: AI Engineer (LLMs | Agentic AI | RAG). We're looking for an "
     "experienced AI Engineer to join our team and build production-ready AI.",
-    "Most people think LLMs think. They don't. Every response comes from prediction.",
 ]
 
 
@@ -640,6 +648,13 @@ def test_recruiter_job_ads_are_caught(text):
     assert is_recruiter_job_ad(text) is True
     assert classify_ad("Recruiter", text, "https://linkedin.com/in/rec", False) == \
         "job/recommendation card"
+
+
+@pytest.mark.parametrize("text", HIRING_POSTS_FILTERED_SINCE_D066)
+def test_conversational_hiring_posts_pass_the_recruiter_heuristic_but_are_filtered(text):
+    assert is_recruiter_job_ad(text) is False
+    assert classify_ad("Author", text, "https://linkedin.com/in/author", False) in (
+        "job/recommendation card", "self-intro/milestone")
 
 
 @pytest.mark.parametrize("text", LEGITIMATE_POSTS)

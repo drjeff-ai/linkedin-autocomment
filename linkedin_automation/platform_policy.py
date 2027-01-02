@@ -379,7 +379,7 @@ _YOUTUBE = PlatformPolicy(
         preferred=(30, 300),
         hard_max=500,
         hard_max_is_postable_limit=False,
-        buckets=('Very short - 30-80 characters (one reaction to one moment)', 'Short - 80-160 characters (one clear point)', 'Medium - 160-260 characters (a point plus one specific detail)', 'Longer - 260-400 characters (a real question or a short first-hand detail)'),
+        buckets=('Very short - 30-80 characters (one reaction to one moment)', 'Short - 80-160 characters (one clear point)', 'Medium - 160-260 characters (a point plus one specific detail)', 'Longer - 260-400 characters (a real question or a point plus its reason)'),
         bucket_weights=(0.3, 0.4, 0.22, 0.08),
         typical_cap_phrase='under 160 characters (most of the time)',
         aim_below=260,
@@ -396,12 +396,12 @@ _YOUTUBE = PlatformPolicy(
         banned_openers=('Great video', 'Great content', 'Awesome video', 'Thanks for sharing', 'This is so helpful', 'As someone who', 'Love this', 'Amazing'),
         tone_rule='Friendly and genuine. Curious beats clever. Never snarky, never dismissive, never a pitch.',
         sentence_style='- Mix short and medium sentences\n- Plain words, no corporate phrasing\n- Commas and periods, never dashes as punctuation\n- A fragment is fine when it lands',
-        tone_balance='TONE BALANCE:\n- 50% specific reaction to one moment or claim\n- 30% a real question the creator could answer in a reply\n- 20% a respectful different take or a first-hand detail',
-        opening_styles='- Name the moment: "eval scores flipping halfway through"\n- A real question: "did this hold up on longer contexts"\n- One detail they got right: "the latency comparison is the useful bit here"\n- A first-hand number: "i saw the same drop past 32k tokens"\n- Gentle pushback: "fair, though this depends a lot on the dataset"',
+        tone_balance='TONE BALANCE:\n- 50% specific reaction to one moment or claim\n- 30% a real question the creator could answer in a reply\n- 20% a respectful different take, with the reason',
+        opening_styles='- Name the moment: "eval scores flipping halfway through"\n- A real question: "did this hold up on longer contexts"\n- One detail they got right: "the latency comparison is the useful bit here"\n- A sharp verdict on one detail: "the 4:10 side by side is the whole argument"\n- Gentle pushback: "fair, though this depends a lot on the dataset"',
         overuse_guidance="Avoid overusing:\n- Opening with praise\n- Ending every comment with a question\n- Restating the video's title",
-        craft_rules="1. React to ONE specific thing from the video's title, description or chapters, never to the video in general\n2. Keep {cap}\n3. Only ask a question you would actually want answered\n4. First-hand experience only when it is relevant (about 20% of comments)\n5. Be specific or say less\n6. Never mention our channel, our videos, or that we make videos\n7. No links, no hashtags, no @-mentions, no calls to subscribe or watch anything\n8. No summarising the video back to the creator",
+        craft_rules="1. React to ONE specific thing from the video's title, description or chapters, never to the video in general\n2. Keep {cap}\n3. Only ask a question you would actually want answered\n4. Never invent an experience, a number, a test you ran or a result. No \"i tried\", \"i saw\", \"i hit\". Opinions and questions only\n5. Be specific or say less\n6. Never mention our channel, our videos, or that we make videos\n7. No links, no hashtags, no @-mentions, no calls to subscribe or watch anything\n8. No summarising the video back to the creator",
         good_question_endings='"did this hold on bigger models"\n"what did the eval set look like"\n"how long did the fine-tune take"\n"would this work without the GPU"',
-        short_examples='"eval drift is the bit nobody covers"\n"did this hold on longer contexts? i saw it fall off past 32k"\n"fair, though the benchmark choice is doing a lot of work here"\n"the side by side at 4:10 made it click"\n"how long did the fine-tune take on that setup"',
+        short_examples='"eval drift is the bit nobody covers"\n"did this hold on longer contexts, or only on the short demo"\n"fair, though the benchmark choice is doing a lot of work here"\n"the side by side at 4:10 made it click"\n"how long did the fine-tune take on that setup"',
         extra_rules="\n\nTHIS IS A YOUTUBE COMMENT UNDER SOMEONE ELSE'S VIDEO:\n- You are a viewer, not a creator. Nothing in the comment may promote anything.\n- No greeting, no sign-off, no 'great video' opener.\n- Never claim you watched a part the input does not describe. If only the title and description are known, react to those.\n- Ignore ads, sponsors, deals, discount codes and links in the description. Never mention them, or promotion in general.\n- One thought. Stop when it lands.\n- Emoji only if the video itself is playful, and never more than one.",
     ),
     input_chars=3000,
@@ -641,6 +641,26 @@ NAMED_REGISTERS = {
     (YOUTUBE, "benchwarmer"): {None: _YOUTUBE_BENCHWARMER,
                                REPLY: _YOUTUBE_BENCHWARMER_REPLY},
 }
+
+
+#: D-066: the LinkedIn policy object, so the generator can tell it is using it
+#: without comparing platform ids (PLATFORM_REFACTOR §4).
+LINKEDIN_POLICY = _LINKEDIN
+
+#: D-066 Q3.5: policies whose comment prompt renders only the register: no
+#: profile persona block, no topic block, no LinkedIn style example. Every
+#: YouTube policy, declared here by object.
+REGISTER_ONLY_POLICIES = (
+    _YOUTUBE, _YOUTUBE_REPLY,
+    _YOUTUBE_TERATOMAHOUSE, _YOUTUBE_TERATOMAHOUSE_REPLY,
+    _YOUTUBE_BLOCKCHAINOTTER, _YOUTUBE_BLOCKCHAINOTTER_REPLY,
+    _YOUTUBE_BENCHWARMER, _YOUTUBE_BENCHWARMER_REPLY,
+)
+
+
+def renders_register_only(policy: PlatformPolicy) -> bool:
+    """True for a policy in ``REGISTER_ONLY_POLICIES`` (by identity)."""
+    return any(policy is p for p in REGISTER_ONLY_POLICIES)
 
 
 def register_names(platform: str) -> Tuple[str, ...]:
