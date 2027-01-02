@@ -7,6 +7,8 @@ channel are fields whose defaults change nothing: V1's ``publisher`` (Buffer)
 and I1's ``video_column``, ``video_max_bytes``, ``media_required``,
 ``max_hashtags`` and ``preflight``. Instagram is appended after them.
 S1 (D-056) adds ``images_refused`` (default False) and appends TikTok.
+D-065 adds ``image_max_bytes`` and ``thread_column`` (default None) and the
+direct channels, which are not in the Buffer registry at all.
 """
 
 import dataclasses
@@ -61,6 +63,8 @@ I1_DEFAULTS = {"video_column": None, "video_max_bytes": None,
                "media_required": False, "max_hashtags": None, "preflight": None}
 #: S1's field, at the value every channel before TikTok must hold.
 S1_DEFAULTS = {"images_refused": False}
+#: D-065's fields, at the value every Buffer channel must hold.
+D065_DEFAULTS = {"image_max_bytes": None, "thread_column": None}
 
 
 def test_every_existing_channel_is_unchanged():
@@ -71,7 +75,11 @@ def test_every_existing_channel_is_unchanged():
         assert fields.pop("publisher") == channels.BUFFER, cid
         assert {k: fields.pop(k) for k in I1_DEFAULTS} == I1_DEFAULTS, cid
         assert {k: fields.pop(k) for k in S1_DEFAULTS} == S1_DEFAULTS, cid
+        assert {k: fields.pop(k) for k in D065_DEFAULTS} == D065_DEFAULTS, cid
         assert fields == golden, cid
+    for cid, channel in channels.REGISTRY.items():
+        fields = _fields(channel)
+        assert {k: fields[k] for k in D065_DEFAULTS} == D065_DEFAULTS, cid
 
 
 def test_the_golden_goes_red_when_an_existing_channel_moves():
@@ -82,6 +90,8 @@ def test_the_golden_goes_red_when_an_existing_channel_moves():
         moved = _fields(dataclasses.replace(channels.PINTEREST, **change))
         moved.pop("publisher")
         moved.pop("images_refused")
+        for k in D065_DEFAULTS:
+            moved.pop(k)
         popped = {k: moved.pop(k) for k in I1_DEFAULTS}
         assert popped != I1_DEFAULTS or moved != pin, change
 
@@ -100,7 +110,8 @@ def test_instagram_is_declared_as_i1_specified():
         "publisher": "buffer", "video_column": "video_path",
         "video_max_bytes": 300000000, "media_required": True, "max_hashtags": 30,
         "preflight": "linkedin_automation.channels._instagram_preflight",
-        "images_refused": False}
+        "images_refused": False, "image_max_bytes": None,
+        "thread_column": None}
 
 
 def test_tiktok_is_declared_as_s1_specified():
@@ -117,7 +128,8 @@ def test_tiktok_is_declared_as_s1_specified():
         "publisher": "buffer", "video_column": "video_path",
         "video_max_bytes": 1000000000, "media_required": True, "max_hashtags": None,
         "preflight": "linkedin_automation.channels._tiktok_preflight",
-        "images_refused": True}
+        "images_refused": True, "image_max_bytes": None,
+        "thread_column": None}
 
 
 def test_the_golden_goes_red_when_an_existing_channel_gains_images_refused(monkeypatch):

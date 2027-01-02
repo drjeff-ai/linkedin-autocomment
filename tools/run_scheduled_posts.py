@@ -133,6 +133,21 @@ youtube-engage every 15 minutes from 08:00, both with --scheduled, which
 refuses unless the profile's engagement config says auto_run: true. Approval
 stays a person's, per draft, in Review.
 
+Direct channels (D-065, linkedin_automation/direct_publish.py, DEC-132):
+Bluesky and Threads post through their own APIs, never Buffer, so the app
+keeps their queue and sends each row when it is due. The overlay must say
+`publisher: bluesky_api` or `publisher: threads_api`, and may not also name a
+Buffer channel or key. Both take the production gate and the channel's
+publisher lock:
+
+    direct-queue --profile P --platform bluesky|threads --csv F [--dry-run]
+                      validate and queue the calendar's rows, each given its
+                      due_at from date and time_window
+    post-due     --profile P --platform bluesky|threads [--dry-run] [--now ISO]
+                      send every queued row now due, oldest first; a row over
+                      6 hours late is not posted ("missed its window"); no
+                      retry within a run. --now pins the clock (dry runs).
+
 `comment` is the one to put on a schedule - every 15 minutes is ample, since it
 does nothing for rows whose posts have not published yet.
 
@@ -153,6 +168,7 @@ from dotenv import load_dotenv  # noqa: E402
 
 from linkedin_automation import channels  # noqa: E402
 from linkedin_automation import csv_pipeline as cp  # noqa: E402
+from linkedin_automation import direct_publish  # noqa: E402
 from linkedin_automation import platforms  # noqa: E402
 from linkedin_automation import profile_manager as pm  # noqa: E402
 from linkedin_automation import topup  # noqa: E402
@@ -374,6 +390,33 @@ def _mirror_after_schedule(profile, out=print):
     return code
 
 
+def _direct_command(ap, args, platform_given, out=print):
+    """post-due and direct-queue (D-065): a direct channel's own queue."""
+    if not args.profile:
+        ap.error("%s needs --profile" % args.pass_name)
+    if not platform_given:
+        ap.error("%s needs --platform (%s)"
+                 % (args.pass_name, "|".join(sorted(channels.DIRECT))))
+    platform = platform_given.strip().lower()
+    if args.pass_name == "direct-queue":
+        if not args.csv:
+            ap.error("direct-queue needs --csv")
+        rows = cp.read_rows(args.csv)
+        out("read %d rows from %s" % (len(rows), args.csv))
+        code, _s = direct_publish.queue_csv(args.profile, platform, rows,
+                                            dry_run=args.dry_run, out=out)
+        return code
+    now = None
+    if args.now:
+        now = direct_publish.parse_utc(args.now)
+        if now is None:
+            ap.error("--now must be a UTC ISO time with a zone, e.g. "
+                     "2027-01-02T16:50:00Z")
+    code, _s = direct_publish.post_due(args.profile, platform,
+                                       dry_run=args.dry_run, now=now, out=out)
+    return code
+
+
 def main():
     _make_output_unicode_safe()
     ap = argparse.ArgumentParser(
@@ -389,7 +432,7 @@ def main():
         "youtube-title", "youtube-description", "youtube-apply-plan", "youtube-footer",
         "youtube-grow", "youtube-find",
         "youtube-draft", "youtube-engage", "youtube-morning", "instagram-from-youtube",
-        "social-mirror"])
+        "social-mirror", "post-due", "direct-queue"])
     ap.add_argument("--csv", help="the content calendar (schedule pass)")
     ap.add_argument("--channel-id",
                     help="Buffer channel id. Defaults to the resolved "
@@ -483,6 +526,9 @@ def main():
                          "image_path: a local file, uploaded when sent)")
     ap.add_argument("--link", default=None, metavar="U",
                     help="topical-post: the post's link")
+    ap.add_argument("--now", default=None, metavar="ISO",
+                    help="post-due: the time to act as (UTC ISO, e.g. "
+                         "2027-01-02T16:50:00Z); default the real time")
     ap.add_argument("--log-file", default=None,
                     help="also append this run's log to this file")
     ap.add_argument("--verbose", action="store_true")
@@ -591,6 +637,9 @@ def main():
 
     if args.pass_name == "topical-post":
         return _topical_post_command(ap, args, out=out)
+
+    if args.pass_name in ("post-due", "direct-queue"):
+        return _direct_command(ap, args, platform_given, out=out)
 
     if args.pass_name == "topup":
         if not args.profile:

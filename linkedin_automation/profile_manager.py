@@ -708,6 +708,15 @@ def resolve_scheduled(profile_name: str = None,
     env = os.environ if env is None else env
     platform = (platform or platforms.DEFAULT).strip().lower()
 
+    # A direct channel (D-065) has no Buffer settings to resolve, and every
+    # Buffer path resolves through here: refusing it here keeps it out of all
+    # of them, whatever its overlay holds.
+    if channels.is_direct(platform):
+        raise ScheduledConfigError(
+            "%s publishes through its own API (%s), not Buffer, so it has no "
+            "Buffer settings. Use run_scheduled_posts.py post-due for it."
+            % (platform, channels.DIRECT[platform].publisher))
+
     section = (get_profile_config(profile_name) or {}).get("scheduled_posting")
     section = section if isinstance(section, dict) else {}
     overlays = section.get("platforms")

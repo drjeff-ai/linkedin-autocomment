@@ -75,6 +75,20 @@ OAUTH_CHANNEL = "oauth_channel"
 BUFFER = "buffer"
 #: The YouTube Data API, through ``youtube_channel`` (V1, DEC-058).
 YOUTUBE_API = "youtube_api"
+#: Bluesky's AT Protocol, through ``bluesky_client`` (D-065, DEC-132).
+BLUESKY_API = "bluesky_api"
+#: The Threads API, through ``threads_client`` (D-065, DEC-132).
+THREADS_API = "threads_api"
+#: The publishers that post the moment they are called, with no queue of their
+#: own. Their rows wait in the app's state file and ``direct_publish``'s
+#: ``post-due`` sends each when it is due. No Buffer path ever reaches them.
+DIRECT_PUBLISHERS = (BLUESKY_API, THREADS_API)
+
+#: For a direct channel: the account is proven by the credentials themselves
+#: (Bluesky's session answers with its handle, a Threads token records the
+#: username it was minted for) and checked against the profile's overlay before
+#: anything is posted. Never a Buffer call.
+DIRECT_ACCOUNT = "direct_account"
 
 #: The one Buffer key variable a channel with a fixed key reads.
 FIXED_BUFFER_KEY_ENV = "BUFFER_API_KEY"
@@ -83,8 +97,13 @@ FIXED_BUFFER_KEY_ENV = "BUFFER_API_KEY"
 #: captions (an emoji outside the BMP counts as two).
 UTF16 = "utf16"
 
+#: A text limit counted in user-perceived characters (grapheme clusters), the
+#: way Bluesky counts a post (``maxGraphemes`` 300 in ``app.bsky.feed.post``).
+GRAPHEMES = "graphemes"
+
 #: How a text limit's unit is named in a validation message.
-_UNIT_WORDS = {"chars": "characters", UTF16: "UTF-16 units"}
+_UNIT_WORDS = {"chars": "characters", UTF16: "UTF-16 units",
+               GRAPHEMES: "characters (graphemes)"}
 
 
 class UnknownChannel(ValueError):
@@ -180,6 +199,14 @@ class Channel:
     #: TikTok). Last, with a default, so every declaration before it is
     #: unchanged.
     images_refused: bool = False
+    #: The largest image file accepted, in bytes. Over it is refused at queue
+    #: and send time, never resized (D-065: Bluesky's uploadBlob limit). None:
+    #: only ``image_host.read_image``'s own checks.
+    image_max_bytes: Optional[int] = None
+    #: The CSV column whose text posts as a reply to the row's own post (a
+    #: self-thread), held to the same ``text_limit`` as the body. None: no
+    #: thread column.
+    thread_column: Optional[str] = None
 
     def __post_init__(self):
         names = [column.name for column in self.extra_columns]
@@ -406,13 +433,60 @@ TIKTOK = Channel(
     images_refused=True,
 )
 
+#: Bluesky's own limit on one uploaded image (``com.atproto.repo.uploadBlob``
+#: for ``app.bsky.embed.images``): 1,000,000 bytes.
+BLUESKY_IMAGE_MAX_BYTES = 1000000
+BLUESKY_ALT_TEXT_COLUMN = "alt_text"
+BLUESKY_THREAD_COLUMN = "thread"
+
+BLUESKY = Channel(
+    id=platforms.BLUESKY,
+    label="Bluesky",
+    # Bluesky does not auto-link, so bluesky_client adds a link facet for it.
+    link_placement=BODY,
+    # 300 graphemes; a URL counts its full length (no shortener).
+    text_limit=TextLimit(unit=GRAPHEMES, maximum=300, url_cost=None),
+    identity_check=DIRECT_ACCOUNT,
+    config_layout=OVERLAY,
+    key_env=None,
+    state_path=PLATFORM_DIR,
+    reconcile_statuses=(),
+    # Alt text: Bluesky's own client stops at 2,000 characters.
+    extra_columns=(ExtraColumn(BLUESKY_ALT_TEXT_COLUMN, limit=2000),
+                   ExtraColumn(BLUESKY_THREAD_COLUMN)),
+    alt_text_column=BLUESKY_ALT_TEXT_COLUMN,
+    publisher=BLUESKY_API,
+    image_max_bytes=BLUESKY_IMAGE_MAX_BYTES,
+    thread_column=BLUESKY_THREAD_COLUMN,
+)
+
+THREADS = Channel(
+    id=platforms.THREADS,
+    label="Threads",
+    # Threads builds the link preview itself from a link in the text.
+    link_placement=BODY,
+    text_limit=TextLimit(unit=platform_policy.CHARS, maximum=500,
+                         url_cost=None),
+    identity_check=DIRECT_ACCOUNT,
+    config_layout=OVERLAY,
+    key_env=None,
+    state_path=PLATFORM_DIR,
+    reconcile_statuses=(),
+    publisher=THREADS_API,
+)
+
 #: Every declared channel, by id, in declaration order.
 CHANNELS = {c.id: c for c in (LINKEDIN, X, PINTEREST, YOUTUBE, INSTAGRAM,
-                              TIKTOK)}
+                              TIKTOK, BLUESKY, THREADS)}
 
 #: The channels Buffer publishes, by id. Every Buffer path iterates this, so
 #: a channel with another publisher never reaches a Buffer call.
 REGISTRY = {cid: c for cid, c in CHANNELS.items() if c.publisher == BUFFER}
+
+#: The channels the app publishes directly (D-065), by id. Disjoint from
+#: :data:`REGISTRY` by construction; ``direct_publish`` is their only sender.
+DIRECT = {cid: c for cid, c in CHANNELS.items()
+          if c.publisher in DIRECT_PUBLISHERS}
 
 
 def get(channel_id: str) -> Channel:
@@ -446,11 +520,23 @@ def undeclared(channel_id: str) -> Channel:
 def resolve(channel_id) -> Channel:
     """The declaration for ``channel_id``, or :func:`undeclared` for it.
 
+    A Buffer channel or a direct one (D-065): the shared row rules (columns,
+    row key, composition, limits, state path) read the direct declaration, and
+    every Buffer entry point refuses a direct id before it gets this far
+    (``is_direct``). YouTube still gets :func:`undeclared`, as before.
+
     No normalisation here: each caller keeps the casing and stripping it always
     applied, so its answer for any input is what it was before the registry.
     """
-    channel = REGISTRY.get(channel_id) if isinstance(channel_id, str) else None
+    channel = None
+    if isinstance(channel_id, str):
+        channel = REGISTRY.get(channel_id) or DIRECT.get(channel_id)
     return channel if channel is not None else undeclared(channel_id)
+
+
+def is_direct(channel_id) -> bool:
+    """True for a channel the app publishes directly, never through Buffer."""
+    return isinstance(channel_id, str) and channel_id in DIRECT
 
 
 def flat_config_ids():

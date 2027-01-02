@@ -1180,7 +1180,10 @@ Pinterest placement without one is unchanged
 (`tests/fixtures/window_placement_golden.json`, generated before F5). The
 dashboard's add-one-post dropdown still offers the three defaults.
 
-*Verification anchor (10.2): 2026-12-12, branch `r13-buffer-topical` (the
+`schedule_pass` refuses a direct channel (§10.16) before anything else.
+
+*Verification anchor (10.2): 2027-01-01, branch `p1-direct-seam` (the direct
+refusal); 2026-12-12, branch `r13-buffer-topical` (the
 topical skip, `tests/test_topical_posts.py`); 2026-11-20, branch `f5-extra-windows`
 (`tests/test_extra_windows.py`, `tests/test_window_defaults_golden.py`);
 2026-11-17, branch `f4-per-day-count`
@@ -1245,9 +1248,14 @@ other name raises here, whether it came through the dashboard or a hand edit. An
 silent LinkedIn default: returning LinkedIn's channel for a typo'd platform
 name would publish X content to LinkedIn, unrecoverably and silently.
 
-*Verification anchor (10.4): 2026-12-30, branch `l1-linkedin-key-env`;
-`resolve_scheduled` and `_flat_key` in `profile_manager.py`,
-`tests/test_linkedin_key_env.py`, `tests/test_scheduled_resolver.py`.*
+A direct channel (§10.16) has no Buffer settings: `resolve_scheduled` refuses
+its id before reading any overlay.
+
+*Verification anchor (10.4): 2027-01-01, branch `p1-direct-seam` (the direct
+refusal, `tests/test_direct_publish.py`); 2026-12-30, branch
+`l1-linkedin-key-env`; `resolve_scheduled` and `_flat_key` in
+`profile_manager.py`, `tests/test_linkedin_key_env.py`,
+`tests/test_scheduled_resolver.py`.*
 
 ### 10.5 Multi-account Buffer caching
 
@@ -1313,7 +1321,12 @@ across channels; the panel's slot count is read for the first channel holding
 rows, gated the same way. The toggle accepts a profile whose only configured
 channel is X.
 
-*Verification anchor (10.7): 2026-11-11, branch `x1-x-csv-drain`;
+The drain iterates `channels.REGISTRY`, so a direct channel (§10.16) is never
+drained.
+
+*Verification anchor (10.7): 2027-01-01, branch `p1-direct-seam` (the drain's
+channels exclude `channels.DIRECT`, `tests/test_direct_publish.py`);
+2026-11-11, branch `x1-x-csv-drain`;
 `tests/test_x_drain.py` asserts channel and key on the recorded Buffer calls.*
 
 ### 10.8 What is not covered here
@@ -1427,7 +1440,10 @@ banner. Refreshed 2026-11-22, branch `v1-youtube`: the `publisher` field;
 `tests/test_channel_registry_golden.py` pins every Buffer channel's fields
 to their values before it. Refreshed 2026-11-26, branch `i1-instagram-buffer`:
 I1's five fields (§10.14) are popped at their defaults and Instagram is
-pinned in full.*
+pinned in full. Refreshed 2027-01-01, branch `p1-direct-seam`: D-065's
+`image_max_bytes` and `thread_column` are popped at None for every Buffer
+channel; `channels.DIRECT` holds Bluesky and Threads and `resolve` returns
+them (§10.16).*
 
 ### 10.10 Pinterest (P5)
 
@@ -1540,7 +1556,12 @@ hashes to. Without that, a stale copy of a row a top-up had re-dated would hash
 to a new key and be posted a second time. The CLI's `schedule --csv` pass does
 not take the lock.
 
-*Verification anchor (10.11): 2026-11-20, branch `f6-topup`;
+`post-due` and `direct-queue` (§10.16) take the same lock on a direct
+channel's state file.
+
+*Verification anchor (10.11): 2027-01-01, branch `p1-direct-seam` (post-due
+refused while the lock is held, `tests/test_direct_publish.py`); 2026-11-20,
+branch `f6-topup`;
 `tests/test_topup.py` covers N and the reserve, order, each board and link
 failure, the overdue re-date, both directions of the lock (a drain and a
 Schedule-button job run from inside a live top-up are refused), the
@@ -2484,6 +2505,96 @@ pass after a bump, the re-date and top-up skips, the route's confirm rule and
 refusals, the queue tag, the CLI, and a golden for the normal add-post form.
 Mutations (no topical skip, no taken slots, no pin, sending every pending
 row, no overdue or SCHEDULED check, HELD rows moved) each turn tests red.*
+
+### 10.16 Direct publishing: Bluesky and Threads (D-065, DEC-132)
+
+Where a platform lets the app post for free with no review, the app posts
+directly instead of through Buffer: Bluesky (AT Protocol, app password) and
+Threads (Threads API, a Meta app's own accounts). A direct API publishes the
+moment it is called, so the app holds the queue itself.
+
+**Declarations.** `channels.BLUESKY` and `channels.THREADS` have publisher
+`bluesky_api` and `threads_api` (`channels.DIRECT_PUBLISHERS`), identity check
+`direct_account`, overlay config and the `platform_dir` state path. They are in
+`channels.DIRECT`, never in `REGISTRY`, so every Buffer path that iterates the
+registry (drain, pills, calendar, topical posts, the dashboard's
+`_req_platform`) never sees them. `channels.resolve` returns a direct
+declaration too, so the shared row rules apply: `row_key`, `validate_row`,
+`compose_for_platform` (link in the body) and `text_limit_problem`. Bluesky's
+limit is 300 graphemes (`channels.GRAPHEMES`, counted by
+`csv_pipeline.grapheme_count`, a stdlib approximation of UAX #29), a URL at its
+full length; it declares `alt_text` and `thread` columns, a 1,000,000-byte
+image limit (`image_max_bytes`, refused at queue and send time, never resized)
+and `thread_column` (the reply is held to the same limit). Threads is 500
+characters. No existing row key moved: LinkedIn, X and Pinterest keys are
+pinned against main in `tests/test_direct_publish.py`.
+
+**Kept out of Buffer.** Two explicit refusals cover every Buffer entry point:
+`profile_manager.resolve_scheduled` raises for a direct id whatever its overlay
+holds (topup, social-mirror, books and the CLI's schedule, comment and status
+passes all resolve through it), and `csv_pipeline.schedule_pass` raises
+`DirectChannelRefused` (an `IdentityRefused`) for a direct platform or a direct
+state file before anything else.
+
+**Queue and states** (`direct_publish.py`). `direct-queue --csv` validates
+with the shared `queue_rows` under the publisher lock, then gives each PENDING
+row its `due_at` from date and time window (`buffer_client.due_at`, the Buffer
+rule, minus its past-time refusal) and makes it SCHEDULED. `post-due` runs
+under the same per-channel lock (§10.11): PENDING rows are accepted first, then
+every SCHEDULED row due now and at most 6 hours late is sent in `due_at`
+order. A row more than 6 hours late goes to `error` "missed its window" and is
+not posted. Just before the call a row is written `sending`; one still there on
+the next run goes to `error` and is never resent (a duplicate cannot be taken
+back). Success is `sent` with the platform's `post_id` and `url`; failure is
+`error` with the message. No retry within a run; one row's failure does not
+stop the next. A Bluesky thread whose first post went out but whose reply
+failed is `sent`, with the error beside it. Exit 0 ok, 1 any error or miss,
+2 refused, 3 production.
+
+**One publisher per channel.** The overlay must say `publisher` explicitly,
+may not also name `buffer_channel_id` or `buffer_api_key_env`, and may carry
+only the keys a direct channel reads (unknown keys are refused). The
+production gate is `check_declared_production` on `identity_slug` (Bluesky
+falls back to its handle), `allow_production=False`.
+
+**Bluesky** (`bluesky_client.py`). Plain HTTPS with `requests` against the PDS
+(`pds`, default `https://bsky.social`). `createSession` with `bluesky_handle`
+and the app password from the variable `bluesky_app_password_env` names,
+which must match `BLUESKY_APP_PASSWORD(_[A-Z0-9_]+)?` or it is refused unread.
+The session is memory-only, checked to answer for the configured handle, and
+refreshed once on `ExpiredToken`. A post is one `createRecord`
+(`app.bsky.feed.post`, `langs: ["en"]`) with link facets at UTF-8 byte
+offsets; an image row embeds `app.bsky.embed.images` with alt text after
+`uploadBlob`; a link row without an image gets an `app.bsky.embed.external`
+card from the page's og tags (card image only if its upload succeeds); the
+`thread` column is a reply with `root` and `parent` set to the first post. The
+URL recorded is `https://bsky.app/profile/<handle>/post/<rkey>`. Error text is
+scrubbed of the password and tokens.
+
+**Threads** (`threads_client.py`, `tools/threads_auth.py`). A container
+(`POST /{user-id}/threads`, TEXT, or IMAGE with an R2 URL from
+`image_host.upload_image`), an IMAGE container polled every 5 s for at most
+2 minutes until FINISHED, then `threads_publish` and a `permalink` read. The
+token lives at `data/<profile>/threads/oauth_token.json`, written like
+YouTube's (temp file, rename). `threads_auth.py` uses `THREADS_APP_ID` and
+`THREADS_APP_SECRET`, scopes `threads_basic,threads_content_publish`, prints
+the redirect URI, reads the code from the address pasted back, exchanges for a
+long-lived token (`th_exchange_token`) and stores it only if `/me` answers for
+the overlay's `identity_slug`. Posting refreshes a token older than 30 days
+(`refresh_access_token`) and refuses one past its expiry with "run
+tools/threads_auth.py". Every error text is scrubbed of the token, secret and
+code. Neither client logs a paid call: both APIs are free.
+
+No task runs `post-due` yet; registering one is the strategist's call once the
+first live post has worked.
+
+*Verification anchor (10.16): 2027-01-01, branch `p1-direct-seam`;
+`tests/test_direct_publish.py` (declarations, graphemes, the sender's due,
+not-due, 6-hour, sending, thread-live, dry-run, lock and config cases, and each
+Buffer entry point refusing a direct id), `tests/test_bluesky_client.py`,
+`tests/test_threads_client.py`. Mutations of each guard (both Buffer refusals,
+the 6-hour check, the two-publisher check, byte offsets, the password-name
+rule, both scrubs, refresh age, expiry, the grapheme unit) each turn tests red.*
 
 ---
 
