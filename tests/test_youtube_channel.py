@@ -291,8 +291,9 @@ def ready(env, n_dated=None):
 def test_youtube_is_declared_with_its_own_publisher():
     c = channels.get("youtube")
     assert c is yt.CHANNEL and c.publisher == channels.YOUTUBE_API
+    # D-065 appends the two direct channels after TikTok.
     assert list(channels.CHANNELS) == ["linkedin", "x", "pinterest", "youtube",
-                                       "instagram", "tiktok"]
+                                       "instagram", "tiktok", "bluesky", "threads"]
     # No Buffer path iterates it.
     assert "youtube" not in channels.REGISTRY
 

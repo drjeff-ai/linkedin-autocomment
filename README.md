@@ -86,11 +86,15 @@ linkedin-automation/
 │   ├── failure_capture.py              # Screenshots + DOM sidecars on browser errors
 │   ├── run_log.py                      # Per-run file log + per-step timing for the poster
 │   ├── post_urn.py                     # One grammar for LinkedIn post URNs (scraper + poster)
+│   ├── direct_publish.py               # Bluesky/Threads queue + due-post sender (D-065)
+│   ├── bluesky_client.py               # Bluesky over the AT Protocol
+│   ├── threads_client.py               # Threads API client + token refresh
 │   └── selector_health.py              # Detects when LinkedIn's DOM breaks selectors
 ├── tools/                              # standalone maintenance / diagnostic scripts
 │   ├── login_check.py                  # Check/establish a profile's LinkedIn session
 │   ├── reconcile_bins.py               # Reconcile + print lifecycle bins
 │   ├── feed_dump.py / connector_dump.py  # Selector-debug helpers (dump live DOM)
+│   ├── threads_auth.py                 # Mint a profile's Threads token (Jeff runs it)
 │   └── run_linkedin_workflow.py        # Non-dashboard CLI pipeline runner
 ├── tests/                              # pytest suite (no browser/network/OpenAI)
 ├── default_profile_config.json         # Per-profile config template
@@ -506,6 +510,33 @@ for the counts.** Files on disk are derived output, never state.
   shows what it would queue. `youtube-schedule` runs it after uploading; if the
   mirror fails, youtube-schedule's exit code does not change.
 
+### Direct posting: Bluesky and Threads (D-065)
+- These two post through their own APIs, not Buffer
+  (`linkedin_automation/direct_publish.py`, docs/ARCHITECTURE.md §10.16). The
+  app keeps their queue, and `post-due` sends each row when it is due. No
+  profile is wired yet, and no task runs `post-due` yet.
+- Bluesky overlay, `scheduled_posting.platforms.bluesky`:
+  `{"publisher": "bluesky_api", "bluesky_handle": "<handle>.bsky.social",
+  "bluesky_app_password_env": "BLUESKY_APP_PASSWORD_<SUFFIX>"}` (optional
+  `identity_slug`, default the handle; optional `pds`, default
+  `https://bsky.social`). Put the app password in `.env` under that name.
+  Rows may carry `alt_text` (for the image) and `thread` (a reply). Images are
+  at most 1,000,000 bytes, and posts at most 300 characters.
+- Threads overlay, `scheduled_posting.platforms.threads`:
+  `{"publisher": "threads_api", "identity_slug": "<threads username>"}`. Put
+  `THREADS_APP_ID` and `THREADS_APP_SECRET` in `.env`, then mint the token once:
+  `.venv\Scripts\python.exe tools\threads_auth.py --profile <p>` (it prints
+  the redirect URI to add to the Meta app, and a link to open). Posts are at
+  most 500 characters. Images are hosted on R2 first.
+- A direct overlay may not also name `buffer_channel_id` or
+  `buffer_api_key_env`. A channel has one publisher, so it moves off Buffer
+  only once its Buffer queue is empty.
+- Queue a calendar, then send what is due:
+  `.venv\Scripts\python.exe tools\run_scheduled_posts.py direct-queue --profile <p> --platform bluesky --csv F [--dry-run]`
+  `.venv\Scripts\python.exe tools\run_scheduled_posts.py post-due --profile <p> --platform bluesky [--dry-run] [--now 2027-01-02T16:50:00Z]`.
+  A row more than 6 hours late is not posted ("missed its window"), and
+  nothing is retried within a run.
+
 ### Instagram engagement (E2/E3, not live yet)
 - An Instagram adapter exists but has never run live: every selector is
   unverified (docs/ARCHITECTURE.md §12.1). It refuses a live browser until a
@@ -600,6 +631,8 @@ Omitted keys keep the human-like defaults in `default_profile_config.json`.
 | `LINKEDIN_ALT_PASSWORD` | No | Fallback password for auto-migration |
 | `PRODUCTION_IDENTITY_SLUGS` | No | Comma-separated `/in/<slug>` value(s) that are the real, production LinkedIn account(s) — see [Production identity guard](#production-identity-guard) |
 | `LINKEDIN_ALLOW_PRODUCTION` | No | Set to `1` as the environment equivalent of `--allow-production` |
+| `BLUESKY_APP_PASSWORD_<SUFFIX>` | No | A Bluesky app password, named by a profile's `bluesky_app_password_env` |
+| `THREADS_APP_ID`, `THREADS_APP_SECRET` | No | The Meta app `tools/threads_auth.py` mints Threads tokens with |
 
 ## Production identity guard
 

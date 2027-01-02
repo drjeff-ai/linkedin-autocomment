@@ -28,6 +28,12 @@ INSTAGRAM = "instagram"
 #: ``channels.REGISTRY``, not ``ALL``.
 TIKTOK = "tiktok"
 
+#: Bluesky and Threads (D-065, DEC-132): published directly through each
+#: platform's own API, not Buffer, declared in ``channels.DIRECT``. Not in
+#: ``ALL``, for the same reason as YouTube.
+BLUESKY = "bluesky"
+THREADS = "threads"
+
 #: Every Buffer and engagement platform id, in a fixed order.
 ALL = (LINKEDIN, X, PINTEREST)
 

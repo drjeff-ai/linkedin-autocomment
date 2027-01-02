@@ -31,6 +31,7 @@ import json
 import logging
 import os
 import re
+import unicodedata
 from datetime import datetime, timedelta, timezone
 
 from . import buffer_client as bc
@@ -247,6 +248,21 @@ class PreflightRefused(IdentityRefused):
     stops on this too, with nothing created."""
 
 
+class DirectChannelRefused(IdentityRefused):
+    """A Buffer path was handed a channel the app publishes directly (D-065).
+    Nothing was sent: two publishers on one channel could post twice."""
+
+
+def refuse_direct(platform, what):
+    """Raise :class:`DirectChannelRefused` when ``platform`` is a direct
+    channel. Every Buffer entry point calls this before anything else."""
+    if channels.is_direct(platform):
+        raise DirectChannelRefused(
+            "refusing to %s on %s: it publishes through its own API (%s), "
+            "never Buffer. Use run_scheduled_posts.py post-due. Nothing was "
+            "sent." % (what, platform, channels.DIRECT[platform].publisher))
+
+
 class BoardLookupUnavailable(IdentityRefused):
     """A board_lookup channel's boards could not be read or were not given.
 
@@ -302,6 +318,60 @@ def counted_length(text, url_cost=None):
     if url_cost is None:
         return len(text)
     return len(_URL_RE.sub("u" * url_cost, text))
+
+
+_ZWJ = "\u200d"
+
+
+def _extends_cluster(cp):
+    """Does code point ``cp`` continue the grapheme cluster before it?
+
+    Combining marks, the zero-width joiner, variation selectors, emoji skin
+    tone modifiers and emoji tag characters. A stdlib approximation of
+    Unicode UAX #29, which Python does not ship: it agrees with it on text,
+    accents, emoji with modifiers, ZWJ sequences and flags.
+    """
+    ch = chr(cp)
+    return (unicodedata.combining(ch) != 0
+            or unicodedata.category(ch) in ("Mn", "Me", "Mc")
+            or ch == _ZWJ
+            or 0xFE00 <= cp <= 0xFE0F or 0xE0100 <= cp <= 0xE01EF
+            or 0x1F3FB <= cp <= 0x1F3FF
+            or 0xE0020 <= cp <= 0xE007F)
+
+
+def grapheme_count(text):
+    """User-perceived characters in ``text``, as Bluesky counts a post.
+
+    One cluster per base character, with marks and modifiers folded in; a
+    ZWJ joins the next character to the cluster; two regional indicators are
+    one flag; CR LF is one.
+    """
+    count = 0
+    prev = None
+    joined = False
+    ri_open = False
+    for ch in text or "":
+        cp = ord(ch)
+        is_ri = 0x1F1E6 <= cp <= 0x1F1FF
+        if prev is None:
+            new = True
+        elif joined or _extends_cluster(cp):
+            new = False
+        elif prev == "\r" and ch == "\n":
+            new = False
+        elif is_ri and ri_open:
+            new = False
+        else:
+            new = True
+        if new:
+            count += 1
+            ri_open = is_ri
+        elif is_ri:
+            ri_open = False
+        joined = ch == _ZWJ
+        prev = ch
+    return count
 
 
 def x_counted_length(text):
@@ -397,6 +467,10 @@ def validate_row(row, now=None, tz=None, platform=None):
                 image_host.read_image(image)
             except image_host.ImageHostError as exc:
                 problems.append(str(exc))
+            else:
+                problem = image_size_problem(image, channel)
+                if problem:
+                    problems.append(problem)
 
     # Only a channel that declares a text_limit has one checked here: a limit
     # the channel itself enforces, so a post over it cannot go out (X: 280
@@ -438,11 +512,39 @@ def validate_row(row, now=None, tz=None, platform=None):
                                  channel_id), channel_id)
         if problem:
             problems.append(problem)
+
+    # A thread reply is a post of its own, held to the same limit as the body.
+    thread = (str(row.get(channel.thread_column) or "").strip()
+              if channel.thread_column else "")
+    if thread:
+        problem = text_limit_problem(thread, channel_id)
+        if problem:
+            problems.append("%s (the %s reply)" % (problem,
+                                                   channel.thread_column))
     return problems
 
 
 #: One hashtag: ``#`` not preceded by a word character, then word characters.
 HASHTAG_RE = re.compile(r"(?<!\w)#\w+")
+
+
+def image_size_problem(path, channel):
+    """Why the image at ``path`` is too large for ``channel``, or None.
+
+    Refused, never resized: a resized picture is not the one the row names.
+    One rule for queue time (:func:`validate_row`) and send time.
+    """
+    if channel.image_max_bytes is None:
+        return None
+    try:
+        size = os.path.getsize(path)
+    except OSError as exc:
+        return "could not read the size of %s: %s" % (path, exc)
+    if size <= channel.image_max_bytes:
+        return None
+    return ("image is %d bytes, over %s's %d-byte limit: %s. Shrink it; it "
+            "is never resized automatically."
+            % (size, channel.label, channel.image_max_bytes, path))
 
 
 def text_limit_problem(body, platform=None):
@@ -464,6 +566,8 @@ def text_limit_problem(body, platform=None):
         return None
     if limit.unit == channels.UTF16:
         used = len(body.encode("utf-16-le")) // 2
+    elif limit.unit == channels.GRAPHEMES:
+        used = grapheme_count(body)
     else:
         used = counted_length(body, limit.url_cost)
     if used <= limit.maximum:
@@ -1497,6 +1601,11 @@ def schedule_pass(rows, channel_id, state, rng=None, key=None, session=None,
     results = []
     tz = bc.posting_timezone()
     platform = (platform or platforms.DEFAULT).lower()
+    # Before anything: a direct channel never reaches Buffer (D-065). The
+    # state's platform too, so a direct state file handed in under another
+    # name is refused the same way.
+    refuse_direct(platform, "schedule a Buffer post")
+    refuse_direct((state.platform or "").lower(), "schedule a Buffer post")
     channel = channels.resolve(platform)
 
     # THE IDENTITY GUARD LIVES HERE, not in the CLI.
