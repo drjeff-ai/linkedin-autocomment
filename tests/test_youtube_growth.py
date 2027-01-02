@@ -60,6 +60,7 @@ class GrowApi(FakeApi):
         self.searches = []
         self.info_batches = []
         self.playlist_calls = []
+        self.languages = []
 
     def add(self, n, subs=2000, days=3, kids=False, title=None, playlist=True):
         c = cid(n)
@@ -69,16 +70,19 @@ class GrowApi(FakeApi):
         self.uploads[c] = days
         return c
 
-    def search_channels(self, service, query, max_results=10):
+    def search_channels(self, service, query, max_results=10, relevance_language=None):
         self._check("search.list")
         self.calls.append("search.list")
+        self.languages.append(relevance_language)
         self.searches.append((query, ye.GROW_MODE_CHANNELS, max_results))
         return [{"channel_id": c, "title": "t", "description": ""}
                 for c in self.results.get((query, ye.GROW_MODE_CHANNELS), [])]
 
-    def search_recent_video_channels(self, service, query, published_after, max_results=50):
+    def search_recent_video_channels(self, service, query, published_after, max_results=50,
+                                     relevance_language=None):
         self._check("search.list")
         self.calls.append("search.list")
+        self.languages.append(relevance_language)
         self.searches.append((query, ye.GROW_MODE_VIDEOS, max_results))
         self.published_after = published_after
         return [{"channel_id": c, "title": "t"}
@@ -296,6 +300,8 @@ def test_the_search_asks_for_50_and_the_video_mode_looks_back_14_days(env):
     grow(env, api, max_units=100)     # use 2: videos
     assert api.searches == [("q", "channels", 50), ("q", "videos", 50)]
     assert api.published_after == yt.utc_z(NOW - timedelta(days=14))
+    # D-066 Q3.1: both growth searches ask for English-relevant results.
+    assert api.languages == ["en", "en"]
 
 
 # ── growth: order, ceilings, stops ──────────────────────────────────────────
@@ -413,7 +419,7 @@ def test_a_search_that_failed_does_not_move_the_cursor(env):
     set_eng(env, discover_queries=["q1", "q2"])
     api = GrowApi(env)
 
-    def boom(service, query, max_results=10):
+    def boom(service, query, max_results=10, relevance_language=None):
         raise youtube_api.YouTubeApiError("search.list failed", status=500)
     api.search_channels = boom
     code, summary = grow(env, api)
@@ -439,7 +445,7 @@ def test_morning_continues_after_a_growth_refusal_or_error(env):
     set_eng(env, discover_queries=["q"])
     api = GrowApi(env)
 
-    def boom(service, query, max_results=10):
+    def boom(service, query, max_results=10, relevance_language=None):
         raise youtube_api.YouTubeApiError("search.list quota", quota=True, status=403)
     api.search_channels = boom
     code, summary = ye.morning(PROFILE, now=NOW, api=api, out=env["out"],

@@ -23,6 +23,10 @@ from typing import List, Dict, Optional, Tuple
 # Per-platform length units and register. Not optional: the generator cannot
 # build a prompt without knowing which platform it is writing for.
 from . import platform_policy
+# The LinkedIn jeff register (D-066): evaluator, gate, voice, rules, validators.
+from . import linkedin_register
+# The YouTube selection gate and per-brand examples (D-066 Q3).
+from . import youtube_selection
 
 # Route TLS verification through the OS trust store so the OpenAI client (httpx)
 # works behind corporate TLS-intercepting proxies, which otherwise cause
@@ -76,6 +80,13 @@ class AuthenticCommentGenerator:
     explicit argument at every call site is the whole guard.
     """
 
+    # Defaults for instances built without __init__ (tests stub the client).
+    uses_linkedin_register = False
+    last_failed_attempt = None
+    platform = None
+    variant = None
+    register_name = None
+
     def __init__(self, input_file: str, model: str = "gpt-4o-mini",
                  max_comments: int = None, profile_name: str = None,
                  *, platform: str, variant: str = None, register_name: str = None):
@@ -85,6 +96,8 @@ class AuthenticCommentGenerator:
         # ``variant`` picks a second declared voice (YouTube's own-video reply);
         # ``register_name`` a profile's named register (DEC-077).
         self.platform = platform
+        self.variant = variant
+        self.register_name = register_name
         self.policy = platform_policy.policy_for(platform, variant, register_name)
         self.register = self.policy.register
         self.length = self.policy.length
@@ -99,6 +112,12 @@ class AuthenticCommentGenerator:
         # _trash_rejected_in_store). Initialized here so the attribute always
         # exists even if selection never runs.
         self.rejected_posts = []
+        # D-066 Q2.3: posts whose 3 attempts all failed validation, with the
+        # last attempt, so generate_all_comments can trash them. And the last
+        # failed attempt of the most recent generate_comment call (None when
+        # it succeeded or never got an attempt back, e.g. an API error).
+        self.generation_failures = []
+        self.last_failed_attempt = None
         
         # Setup directories (profile-specific)
         if HAS_PROFILE_MANAGER:
@@ -139,6 +158,14 @@ class AuthenticCommentGenerator:
         self.stay_on_post_topic = bool(
             (self.config or {}).get("comment_generator", {}).get("stay_on_post_topic", True)
         )
+
+        # D-066: LinkedIn profiles with a register use its strict evaluator and
+        # its generation prompt; every other profile and platform is unchanged.
+        # Keyed on the LinkedIn policy object, not a platform id, so no platform
+        # branch lives outside the registry (PLATFORM_REFACTOR §4).
+        self.uses_linkedin_register = (
+            self.policy is platform_policy.LINKEDIN_POLICY
+            and self.resolved_profile in linkedin_register.PROFILES)
     
     def load_posted_urls(self) -> set:
         """Load URLs that have already been commented on."""
@@ -214,8 +241,69 @@ RESPOND WITH JSON:
         except Exception:
             self.logger.debug("Failed to write api_usage.jsonl", exc_info=True)
 
+    def evaluate_with_register(self, post: Dict) -> Dict:
+        """The register's strict evaluator (D-066 Q1.7), verbatim, JSON mode.
+
+        Returns the evaluator's JSON object. On any API or JSON error it
+        returns ``{"verdict": "skip", "error": ...}``: an error is a skip,
+        never an engage.
+        """
+        try:
+            self._log_api_usage("chat.completions:evaluate", 0.0003)
+            response = self.client.chat.completions.create(
+                model=self.model,
+                messages=[
+                    {"role": "system", "content": linkedin_register.EVALUATOR_SYSTEM},
+                    {"role": "user", "content": linkedin_register.evaluator_user(post)},
+                ],
+                temperature=linkedin_register.EVALUATOR_TEMPERATURE,
+                response_format={"type": "json_object"},
+            )
+            evaluation = json.loads(response.choices[0].message.content)
+            if not isinstance(evaluation, dict):
+                raise ValueError("evaluator returned %s, not a JSON object"
+                                 % type(evaluation).__name__)
+            return evaluation
+        except Exception as e:
+            self.logger.error(f"Evaluation error (skipping the post): {e}")
+            return {"verdict": "skip", "error": str(e),
+                    "reason": f"Evaluation error, skipped: {e}"}
+
+    def evaluate_youtube_video(self, fields: Dict, brand: str) -> Dict:
+        """youtube-selection.md's evaluator (D-066 Q3.3), verbatim, JSON mode.
+
+        ``fields`` fills the evaluator's slots; ``brand`` picks the
+        ``brand_description``. Always gpt-4o-mini at temperature 0.2. On any
+        API or JSON error (an unknown brand included) it returns
+        ``{"verdict": "skip", "error": ...}``: an error is a skip.
+        """
+        try:
+            user = youtube_selection.evaluator_user(fields, brand)
+            self._log_api_usage("chat.completions:youtube_evaluate", 0.0003,
+                                model=youtube_selection.EVALUATOR_MODEL)
+            response = self.client.chat.completions.create(
+                model=youtube_selection.EVALUATOR_MODEL,
+                messages=[
+                    {"role": "system", "content": youtube_selection.EVALUATOR_SYSTEM},
+                    {"role": "user", "content": user},
+                ],
+                temperature=youtube_selection.EVALUATOR_TEMPERATURE,
+                response_format={"type": "json_object"},
+            )
+            evaluation = json.loads(response.choices[0].message.content)
+            if not isinstance(evaluation, dict):
+                raise ValueError("evaluator returned %s, not a JSON object"
+                                 % type(evaluation).__name__)
+            return evaluation
+        except Exception as e:
+            self.logger.error(f"YouTube evaluation error (skipping the video): {e!r}")
+            return {"verdict": "skip", "error": repr(e),
+                    "reason": f"Evaluation error, skipped: {e!r}"}
+
     def evaluate_post_quality(self, post: Dict) -> Dict:
         """Evaluate if post is worth commenting on."""
+        if self.uses_linkedin_register:
+            return self.evaluate_with_register(post)
         try:
             # GPT-4o-mini per PROJECT.md (was hardcoded gpt-3.5-turbo).
             self._log_api_usage("chat.completions:evaluate", 0.0002)
@@ -434,8 +522,24 @@ RESPOND WITH JSON:
             return ""
         return "PROFILE (write as this specific person):\n" + "\n".join(lines)
 
-    def create_authentic_comment_prompt(self, post: Dict, style: Dict, approach: str) -> str:
-        """Create prompt for genuine human comments."""
+    def _youtube_example(self) -> str:
+        """The one example a YouTube prompt shows (D-066 Q3.5): topfive's
+        youtube-selection.md ``style_examples`` for a video comment, the
+        register's own ``short_examples`` otherwise. Never the LinkedIn table's."""
+        examples = youtube_selection.style_examples(
+            self.register_name, self.register,
+            reply=self.variant == platform_policy.REPLY)
+        return random.choice(examples) if examples else ""
+
+    def create_authentic_comment_prompt(self, post: Dict, style: Dict, approach: str,
+                                        hook: str = None) -> str:
+        """Create prompt for genuine human comments.
+
+        YouTube (D-066 Q3.5) renders only the register: no profile persona
+        block, no LinkedIn style example, no topic block, and the gate's
+        ``hook`` as a ``HOOK:`` line when there is one. Every other platform
+        renders exactly as before; ``hook`` is ignored there.
+        """
 
         # Length distribution, weighted toward shorter. Buckets and weights are
         # declared per platform: LinkedIn counts words, X counts characters, and
@@ -503,8 +607,15 @@ SHORT EXAMPLES (this is the target):
 {r.short_examples}
 """
         
-        # Persona / style guidance from the profile config (falls back to {}).
-        persona_block = self._build_persona_block()
+        if platform_policy.renders_register_only(self.policy):
+            guidance = f'Example of natural {r.action}: "{self._youtube_example()}"'
+            if hook and hook.strip():
+                guidance += f"\n\nHOOK: {hook.strip()}"
+        else:
+            # Persona / style guidance from the profile config (falls back to {}).
+            persona_block = self._build_persona_block()
+            guidance = (f"{persona_block}\n{platform_policy.on_topic_rules(r)}\n"
+                        f'Example of natural {r.action}: "{r.example_for(style)}"')
 
         return f"""Write {r.article} {r.surface} {r.action} with this approach:
 
@@ -513,9 +624,7 @@ Instruction: {style['instruction']}
 Engagement approach: {approach}
 Length: {length_instruction}
 
-{persona_block}
-{platform_policy.on_topic_rules(r)}
-Example of natural {r.action}: "{r.example_for(style)}"
+{guidance}
 
 {r.item.upper()} TO RESPOND TO:
 Author: {post.get('author_name', 'Unknown')}
@@ -643,17 +752,37 @@ Write ONLY the {r.action} text:"""
         is_authentic = len(issues) == 0
         return is_authentic, issues
     
+    def register_prompt(self, post: Dict, evaluation: Dict) -> str:
+        """The jeff register's generation prompt (D-066 Q2.1)."""
+        return linkedin_register.render_prompt(
+            post, evaluation or {}, random, self.policy.input_chars)
+
     def generate_comment(self, post: Dict, evaluation: Dict) -> Optional[Dict]:
-        """Generate an authentic comment with AI pattern detection."""
+        """Generate an authentic comment with AI pattern detection.
+
+        Up to 3 attempts. An attempt is used only if it passes every validator
+        and the relevance check. If none does, this returns None and leaves the
+        last attempt in ``self.last_failed_attempt`` (D-066 Q2.3): a failing
+        attempt is never returned as a draft.
+        """
+        self.last_failed_attempt = None
         try:
-            style, approach = self.get_matched_comment_style(evaluation)
-            
-            # Try up to 3 times to get an authentic comment
-            best_attempt = None
-            best_score = float('inf')  # Lower is better (fewer issues)
-            
+            if self.uses_linkedin_register:
+                style = {"name": "register"}
+                approach = (evaluation or {}).get("approach") \
+                    or linkedin_register.DEFAULT_APPROACH
+                system = linkedin_register.SYSTEM_VOICE
+            else:
+                style, approach = self.get_matched_comment_style(evaluation)
+                system = self.register.system_voice
+
+            last_attempt = None
             for attempt in range(3):
-                prompt = self.create_authentic_comment_prompt(post, style, approach)
+                if self.uses_linkedin_register:
+                    prompt = self.register_prompt(post, evaluation)
+                else:
+                    prompt = self.create_authentic_comment_prompt(
+                        post, style, approach, hook=(evaluation or {}).get("hook"))
                 
                 # IMPROVED: Higher temperature for more variety, increase with each attempt
                 temp = random.uniform(0.6 + (attempt * 0.1), 0.9)
@@ -664,7 +793,7 @@ Write ONLY the {r.action} text:"""
                     messages=[
                         {
                             "role": "system",
-                            "content": self.register.system_voice
+                            "content": system
                         },
                         {"role": "user", "content": prompt}
                     ],
@@ -677,6 +806,12 @@ Write ONLY the {r.action} text:"""
                 
                 # Check authenticity with new detector
                 is_authentic, issues = self.detect_ai_patterns(comment)
+                if self.uses_linkedin_register:
+                    # The register's validators, on top of the dash,
+                    # tag-question and first-person-plural checks above.
+                    issues = issues + linkedin_register.validate(
+                        comment, post.get('author_name', ''))
+                    is_authentic = not issues
 
                 word_count = len(comment.split())
 
@@ -697,10 +832,7 @@ Write ONLY the {r.action} text:"""
                     'attempt': attempt + 1
                 }
 
-                # Track best attempt for the fallback (fewest AI-pattern issues).
-                if len(issues) < best_score:
-                    best_score = len(issues)
-                    best_attempt = current
+                last_attempt = current
 
                 # If authentic AND on-topic, use THIS attempt immediately.
                 if is_authentic and relevant:
@@ -711,26 +843,15 @@ Write ONLY the {r.action} text:"""
                 else:
                     self.logger.debug(f"Attempt {attempt + 1}: Issues - {', '.join(issues[:3])}")
             
-            # Use best attempt even if not perfect — EXCEPT when it breaks a
-            # limit the platform itself enforces. Truncation is not a length
-            # policy: a reply cut mid-sentence at 280 characters is worse than no
-            # reply, and an over-limit draft would fail at the composer anyway.
-            # On LinkedIn hard_max is a quality heuristic (the platform accepts a
-            # long comment), so the existing behaviour is unchanged there.
-            if best_attempt and self.length.hard_max_is_postable_limit \
-                    and self.length.exceeds_hard_max(best_attempt['comment']):
+            # No fallback (D-066 Q2.3, DEC-135(3)): a draft that failed every
+            # attempt is skipped, never posted. The caller trashes the post
+            # with reason generation_failed and keeps this last attempt.
+            self.last_failed_attempt = last_attempt
+            if last_attempt:
                 self.logger.warning(
-                    "Discarding best attempt: %d %s exceeds %s's hard limit of %d "
-                    "after %d attempts. Not truncating — returning no draft.",
-                    self.length.measure(best_attempt['comment']), self.length.unit,
-                    self.register.surface, self.length.hard_max, 3)
-                return None
-
-            if best_attempt:
-                if best_attempt['issues']:
-                    self.logger.warning(f"Using best attempt with {len(best_attempt['issues'])} issues: {best_attempt['issues'][0]}")
-                return best_attempt
-
+                    "No attempt passed after 3 tries; skipping the post. Last "
+                    "attempt's issues: %s", last_attempt['issues'][:3]
+                    or ["off-topic (relevance check said NO)"])
             return None
             
         except Exception as e:
@@ -776,6 +897,33 @@ Write ONLY the {r.action} text:"""
 
             evaluation = self.evaluate_post_quality(post)
             post['evaluation'] = evaluation
+
+            if self.uses_linkedin_register:
+                # D-066 Q1.7: the register's gate decides; an error is a skip.
+                passed, why_not = linkedin_register.gate(evaluation)
+                self.logger.info(
+                    f"Post {i+1}: verdict={evaluation.get('verdict')} | "
+                    f"fit={evaluation.get('fit', '-')} "
+                    f"substance={evaluation.get('substance', '-')} "
+                    f"conv={evaluation.get('conversation_potential', '-')} | "
+                    f"{post.get('author_name', '?')[:20]} | "
+                    f"{'engage' if passed else 'skip: ' + why_not} | "
+                    f"reason: {evaluation.get('reason', '')}")
+                if not passed:
+                    if evaluation.get('error'):
+                        post['_trash_reason'] = post_store.REASON_EVALUATOR_ERROR \
+                            if HAS_POST_STORE else 'evaluator_error'
+                    post['_skip_reason'] = evaluation.get('skip_reason') or why_not
+                    self.rejected_posts.append(post)
+                    continue
+                engage_count += 1
+                if not post.get('url'):
+                    no_url_but_engage += 1
+                    self.logger.warning(f"Post {i+1}: worth engaging but NO URL — cannot post, skipping")
+                    continue
+                selected.append(post)
+                continue
+
             verdict = evaluation.get('verdict', 'engage')
             reason = evaluation.get('reason', '')
 
@@ -808,13 +956,18 @@ Write ONLY the {r.action} text:"""
         if no_url_but_engage:
             self.logger.info(f"  ({no_url_but_engage} were worth engaging but had no URL to post to)")
 
-        selected.sort(
-            key=lambda x: (
-                x['evaluation'].get('conversation_potential', 0) +
-                x['evaluation'].get('authenticity', 0)
-            ),
-            reverse=True
-        )
+        if self.uses_linkedin_register:
+            # D-066 Q1.8: highest fit + substance + conversation_potential first.
+            selected.sort(key=lambda x: linkedin_register.rank(x['evaluation']),
+                          reverse=True)
+        else:
+            selected.sort(
+                key=lambda x: (
+                    x['evaluation'].get('conversation_potential', 0) +
+                    x['evaluation'].get('authenticity', 0)
+                ),
+                reverse=True
+            )
         self.logger.info(f"{len(selected)} engageable posts have URLs and will get comments")
 
         # No cap by default: generate for ALL engaging posts. Only slice when the
@@ -900,6 +1053,8 @@ Write ONLY the {r.action} text:"""
                 )
             else:
                 self.logger.error("Failed to generate acceptable comment")
+                if self.last_failed_attempt is not None:
+                    self.generation_failures.append((post, self.last_failed_attempt))
             
             time.sleep(2)
         
@@ -914,7 +1069,30 @@ Write ONLY the {r.action} text:"""
         
         self.save_results(results)
         self._mark_generated_in_store(results)
+        self._trash_generation_failures_in_store()
         return results
+
+    def _trash_generation_failures_in_store(self):
+        """NEW → TRASH(generation_failed) for every post no attempt passed.
+
+        The last attempt goes into ``comment_meta`` for the Trash view. Best
+        effort, like the other store writes here.
+        """
+        failures = getattr(self, "generation_failures", None)
+        if not (HAS_POST_STORE and self.resolved_profile and failures):
+            return
+        try:
+            store = post_store.PostStore(self.resolved_profile, platform=self.platform)
+            moved = sum(1 for post, attempt in failures
+                        if (post.get("url") or "").strip()
+                        and store.mark_generation_failed(post["url"], attempt))
+            if moved:
+                store.save()
+                self.logger.info(
+                    f"Moved {moved} post(s) to TRASH(generation_failed): no "
+                    f"attempt passed the validators.")
+        except Exception:
+            self.logger.warning("Could not record generation failures", exc_info=True)
 
     def _trash_rejected_in_store(self):
         """Move every post this run turned down NEW → TRASH(evaluator_rejected).
@@ -932,7 +1110,9 @@ Write ONLY the {r.action} text:"""
             moved = 0
             for post in rejected:
                 url = (post.get("url") or "").strip()
-                if url and store.reject_by_evaluator(url):
+                reason = post.get("_trash_reason") or post_store.REASON_EVALUATOR_REJECTED
+                if url and store.reject_by_evaluator(
+                        url, reason=reason, skip_reason=post.get("_skip_reason")):
                     moved += 1
             if moved:
                 store.save()

@@ -126,6 +126,10 @@ here ever approves a draft:
                       comment if pacing allows, else say when the next is allowed
     youtube-morning   --profile P [--dry-run] [--scheduled]   grow, find, then
                       draft up to the target minus the unapproved drafts waiting
+    engage-report     --profile P [--days 14]   per ISO week and kind: posted,
+                      visible at the 24 h / 72 h re-checks, likes, replies, the
+                      top 5, and the gate's skip reasons. Read only: no API
+                      call, no write. (youtube-engage makes the re-checks.)
 
 On a schedule (Y2-S, DEC-076): the two Windows tasks from
 tools/setup_youtube_engage_tasks.ps1 run youtube-morning at 07:30 and
@@ -432,7 +436,7 @@ def main():
         "youtube-title", "youtube-description", "youtube-apply-plan", "youtube-footer",
         "youtube-grow", "youtube-find",
         "youtube-draft", "youtube-engage", "youtube-morning", "instagram-from-youtube",
-        "social-mirror", "post-due", "direct-queue"])
+        "social-mirror", "post-due", "direct-queue", "engage-report"])
     ap.add_argument("--csv", help="the content calendar (schedule pass)")
     ap.add_argument("--channel-id",
                     help="Buffer channel id. Defaults to the resolved "
@@ -529,6 +533,8 @@ def main():
     ap.add_argument("--now", default=None, metavar="ISO",
                     help="post-due: the time to act as (UTC ISO, e.g. "
                          "2027-01-02T16:50:00Z); default the real time")
+    ap.add_argument("--days", type=int, default=14, metavar="N",
+                    help="engage-report: the last N days (default 14)")
     ap.add_argument("--log-file", default=None,
                     help="also append this run's log to this file")
     ap.add_argument("--verbose", action="store_true")
@@ -561,6 +567,14 @@ def main():
         if not args.profile:
             ap.error("instagram-from-youtube needs --profile")
         code, _s = ig.from_youtube(args.profile, dry_run=args.dry_run)
+        return code
+
+    if args.pass_name == "engage-report":
+        if not args.profile:
+            ap.error("engage-report needs --profile")
+        if args.days < 1:
+            ap.error("--days must be >= 1")
+        code, _s = ye.engage_report(args.profile, days=args.days, out=out)
         return code
 
     if args.pass_name == "social-mirror":

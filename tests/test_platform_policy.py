@@ -296,8 +296,9 @@ def test_x_never_truncates_an_over_limit_draft(make_generator, monkeypatch):
     assert result is None, "an over-limit X draft must not be returned at all"
 
 
-def test_linkedin_still_returns_a_long_best_attempt(make_generator, monkeypatch):
-    """LinkedIn's hard_max is a quality heuristic, so its behaviour is unchanged."""
+def test_linkedin_no_longer_returns_a_long_best_attempt(make_generator, monkeypatch):
+    """D-066 Q2.3 (DEC-135(3)): no best-attempt fallback on any platform. A draft
+    that fails every attempt is skipped, and the last attempt is kept aside."""
     g = make_generator({}, pp.LINKEDIN)
     long_draft = " ".join(["evaluation"] * 100)      # 100 words > 70
 
@@ -316,8 +317,8 @@ def test_linkedin_still_returns_a_long_best_attempt(make_generator, monkeypatch)
 
     result = g.generate_comment(POST, {"post_category": "technical_discussion"})
 
-    assert result is not None
-    assert result["comment"] == long_draft
+    assert result is None
+    assert g.last_failed_attempt["comment"] == long_draft
 
 
 # ─── The platform argument is required at the CALL SITES, not just in code ────

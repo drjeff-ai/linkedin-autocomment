@@ -16,7 +16,9 @@ them as the E1 engagement adapter (an API adapter: no selectors, no like):**
 * :func:`draft` writes each NEW one with the shared generator and the YouTube
   policy (the reply variant for replies). The input is the title, description,
   chapters and up to 20 top comments: nothing outside the API is fetched, no
-  transcript. The result is GENERATED and waits in Review.
+  transcript. The result is GENERATED and waits in Review. Video candidates
+  first pass the selection gate (D-066 Q3, ``youtube-selection.md``):
+  ``videos.list`` details, a language check, then the evaluator.
 * :func:`engage` posts at most one approved comment per call. ``classify`` and
   ``already_commented`` run first; ``post_and_verify`` gives one of three
   outcomes. Nothing is retried.
@@ -51,6 +53,7 @@ from . import profile_manager as pm
 from . import publisher_lock
 from . import youtube_api
 from . import youtube_channel as yt
+from . import youtube_selection
 from . import youtube_series as ys
 
 logger = logging.getLogger(__name__)
@@ -134,6 +137,8 @@ GROW_RESULTS = 50
 GROW_MAX_UNITS = 320
 GROW_MODE_CHANNELS = "channels"   # search.list type=channel, by relevance
 GROW_MODE_VIDEOS = "videos"       # search.list type=video, by date, last 14 days
+#: D-066 Q3.1: growth's searches ask Google for English-relevant results.
+GROW_RELEVANCE_LANGUAGE = "en"
 SOURCE_MANUAL = "manual"
 SOURCE_GROWTH = "growth:"
 
@@ -161,6 +166,11 @@ REASON_COMMENTS_DISABLED = "youtube_comments_disabled"
 REASON_NO_CONTENT = "youtube_no_content"
 #: An approved video draft whose video is over ``STALE_AFTER`` old (R10).
 REASON_STALE = "youtube_stale"
+#: A video the selection gate skipped (D-066 Q3): non-English before any
+#: OpenAI call, or the evaluator's skip, low scores, empty hook or error. The
+#: record keeps ``skip_reason``. Computed, but like ``REASON_NO_CONTENT`` it is
+#: not an auto reason: find never re-adds a known key, and a person can restore.
+REASON_YOUTUBE_GATE = "youtube_gate"
 
 # Refusals.
 REFUSE_WINDOW = "outside_window"
@@ -971,12 +981,14 @@ def grow_watch_list(profile, dry_run=False, max_units=None, now=None, api=None,
                 mode = growth_mode(growth, query)
                 if mode == GROW_MODE_CHANNELS:
                     found = call(SEARCH_UNITS, "search.list", "q=%s" % query,
-                                 api.search_channels, query, max_results=GROW_RESULTS)
+                                 api.search_channels, query, max_results=GROW_RESULTS,
+                                 relevance_language=GROW_RELEVANCE_LANGUAGE)
                 else:
                     found = call(SEARCH_UNITS, "search.list", "q=%s videos" % query,
                                  api.search_recent_video_channels, query,
                                  yt.utc_z(now - GROW_VIDEO_LOOKBACK),
-                                 max_results=GROW_RESULTS)
+                                 max_results=GROW_RESULTS,
+                                 relevance_language=GROW_RELEVANCE_LANGUAGE)
                 # The search was made (and charged): the cursor moves on.
                 growth["next_query"] = (idx + 1) % len(queries)
                 uses[query] = int(uses.get(query, 0)) + 1
@@ -1405,27 +1417,44 @@ def _video_when(rec):
     return yd.get("published_at") or rec.get("scraped_at") or ""
 
 
-def _pick_videos(videos, n, info):
+def _creator(rec):
+    return (rec.get("youtube") or {}).get("channel_id") or ("?" + rec.get("key", ""))
+
+
+def _pick_videos(videos, n, info, rank=None):
     """At most ``n`` NEW video records, one per creator. A creator with a video
     draft already waiting is skipped; within a creator the newest video wins;
     creators go in order of our last comment on them, never-commented first,
     then oldest; of the ``n``, at least ``COLLAB_MIN_DRAFTS`` come from collab
     creators when that many have new videos, the rest filled in the same
-    order. A record with no creator id stands for a creator of its own."""
+    order. A record with no creator id stands for a creator of its own.
+
+    With ``rank`` (a sort key, smallest first: the gate's 48-hour-then-score
+    order, D-066 Q3.4) that order replaces both: the best-ranked video of a
+    creator wins and creators go in the order of their best video. One per
+    creator and the collab minimum stay (DEC-089)."""
     info = info or {}
     waiting = info.get("waiting") or set()
     last = info.get("last_comment") or {}
     collab = info.get("collab") or set()
     best = {}
     for r in videos:
-        cid = (r.get("youtube") or {}).get("channel_id") or ("?" + r.get("key", ""))
+        cid = _creator(r)
         if cid in waiting:
             continue
         cur = best.get(cid)
-        if cur is None or (_video_when(r), r.get("key", "")) > (_video_when(cur), cur.get("key", "")):
+        if cur is None:
             best[cid] = r
-    order = sorted(best, key=lambda cid: (last.get(cid) is not None, last.get(cid) or "",
-                                          best[cid].get("scraped_at") or "", cid))
+        elif rank is not None:
+            if (rank(r), r.get("key", "")) < (rank(cur), cur.get("key", "")):
+                best[cid] = r
+        elif (_video_when(r), r.get("key", "")) > (_video_when(cur), cur.get("key", "")):
+            best[cid] = r
+    if rank is not None:
+        order = sorted(best, key=lambda cid: (rank(best[cid]), cid))
+    else:
+        order = sorted(best, key=lambda cid: (last.get(cid) is not None, last.get(cid) or "",
+                                              best[cid].get("scraped_at") or "", cid))
     n = max(0, int(n))
     chosen = [cid for cid in order if cid in collab][:min(COLLAB_MIN_DRAFTS, n)]
     for cid in order:
@@ -1437,29 +1466,218 @@ def _pick_videos(videos, n, info):
     return [best[cid] for cid in chosen]
 
 
-def _pick_new(new, limit, limits, info=None):
+def _pick_new(new, limit, limits, info=None, rank=None):
     """The NEW records to draft: at most ``limit`` in all, or with ``limits``
     (``{kind: n}``) at most n of each kind and none of a kind it does not name.
 
     Video records follow :func:`_pick_videos` (one per creator, newest video,
-    creators we commented on longest ago first, a collab minimum). Replies go
-    oldest first. With only ``limit``, the picked videos and the replies are
-    merged oldest first and cut to ``limit``."""
+    creators we commented on longest ago first, a collab minimum; or the
+    gate's ``rank``). Replies go oldest first. With only ``limit``, the picked
+    videos and the replies are merged oldest first and cut to ``limit``; with
+    a ``rank``, the ranked videos come first."""
     new = sorted(new, key=lambda r: r.get("scraped_at") or "")
     videos = [r for r in new if (r.get("youtube") or {}).get("kind") == KIND_VIDEO]
     others = [r for r in new if (r.get("youtube") or {}).get("kind") != KIND_VIDEO]
     if limits is None:
         n = max(0, int(limit))
-        merged = _pick_videos(videos, n, info) + others
+        merged = _pick_videos(videos, n, info, rank) + others
+        if rank is not None:
+            return merged[:n]
         return sorted(merged, key=lambda r: r.get("scraped_at") or "")[:n]
     left = {k: max(0, int(n)) for k, n in limits.items()}
-    todo = _pick_videos(videos, left.get(KIND_VIDEO, 0), info)
+    todo = _pick_videos(videos, left.get(KIND_VIDEO, 0), info, rank)
     for r in others:
         kind = (r.get("youtube") or {}).get("kind")
         if left.get(kind, 0) > 0:
             left[kind] -= 1
             todo.append(r)
     return todo
+
+
+# ── the selection gate (D-066 Q3, youtube-selection.md) ─────────────────────
+
+#: The gate stops after this many evaluator errors in a row; the rest stay NEW
+#: for the next run. An outage costs a few candidates, not the morning's 40.
+GATE_MAX_CONSECUTIVE_ERRORS = 3
+
+
+def video_slots(limit, limits):
+    """How many video drafts this run may make."""
+    if limits is None:
+        return max(0, int(limit))
+    return max(0, int(limits.get(KIND_VIDEO, 0)))
+
+
+def gate_candidates(new, info):
+    """The NEW video records the gate may look at, newest first. A creator with
+    a video draft already waiting is left out: it would not be picked."""
+    waiting = (info or {}).get("waiting") or set()
+    videos = [r for r in new if (r.get("youtube") or {}).get("kind") == KIND_VIDEO
+              and _creator(r) not in waiting]
+    return sorted(videos, key=lambda r: (_video_when(r), r.get("key", "")), reverse=True)
+
+
+def stored_gate_pass(rec):
+    """The evaluation a record passed the gate with on an earlier run, or None.
+    A video that passed and was not picked is not evaluated (or billed) again."""
+    gate = (rec.get("youtube") or {}).get("gate") or {}
+    return gate.get("evaluation") if gate.get("passed") else None
+
+
+def _has_details(rec):
+    return "duration" in (rec.get("youtube") or {})
+
+
+def store_details(rec, det):
+    """``videos.list`` details onto the record: duration and views always (None
+    when Google gives none), the languages only when Google states them."""
+    yd = rec.setdefault("youtube", {})
+    yd["duration"] = det.get("duration")
+    yd["views"] = det.get("views")
+    for k in ("default_language", "default_audio_language"):
+        if det.get(k):
+            yd[k] = det[k]
+
+
+def video_language(rec):
+    """``(language, is_english)`` for one record (D-066 Q3.2)."""
+    yd = rec.get("youtube") or {}
+    return youtube_selection.language_for(
+        yd.get("default_language"), yd.get("default_audio_language"),
+        yd.get("title"), yd.get("description"))
+
+
+def gate_fields(rec, top_comments, language, now):
+    """The evaluator's slots for one video, from the record and the top comments."""
+    yd = rec.get("youtube") or {}
+    return {
+        "title": yd.get("title") or "",
+        "channel_title": yd.get("channel_title") or rec.get("author") or "",
+        "age": youtube_selection.age_phrase(yd.get("published_at"), now),
+        "duration": youtube_selection.duration_phrase(yd.get("duration")),
+        "views": youtube_selection.views_phrase(yd.get("views")),
+        "language": language,
+        "description": clean_description(yd.get("description")),
+        "top_comments": "\n".join(
+            "- " + c[:TOP_COMMENT_CHARS].replace("\n", " ")
+            for c in (top_comments or [])[:TOP_COMMENTS]),
+    }
+
+
+def _gate_trash(rec, skip_reason, now, evaluation=None):
+    yd = rec.setdefault("youtube", {})
+    yd["gate"] = {"passed": False, "at": yt.utc_z(now), "evaluation": evaluation}
+    rec.update(status=post_store.TRASH, trash_reason=REASON_YOUTUBE_GATE,
+               skip_reason=skip_reason, updated_at=yt.utc_z(now))
+
+
+def _top_comments(g, api, rec):
+    yd = rec.get("youtube") or {}
+    threads, _n = g.call(LIST_UNITS, "commentThreads.list relevance", rec["key"],
+                         api.comment_threads_page, video_id=yd.get("video_id"),
+                         order="relevance", max_results=TOP_COMMENTS)
+    return [t.get("text") or "" for t in threads]
+
+
+def run_gate(ctx, g, api, store, cands, video_generator, now, top_comments, failed,
+             skipped_no_content):
+    """The selection gate over ``cands`` (newest first). Returns ``(passed,
+    evaluations, stats)``.
+
+    Per candidate, in order: a stored pass is kept as it is; no content goes
+    to TRASH (``youtube_no_content``) before any call; ``videos.list`` details
+    are fetched in batches of 50 (1 unit each) and stored; a non-English video
+    goes to TRASH (``youtube_gate``, ``skip_reason`` language) before any
+    OpenAI call; then the top comments (1 unit, kept for drafting) and the
+    evaluator. At most ``MAX_EVALUATIONS`` evaluator calls; the rest stay NEW.
+    A skip, a failed gate or an evaluator error goes to TRASH (``youtube_gate``)
+    with its ``skip_reason``. A ``YouTubeApiError`` other than a gone video
+    propagates to the caller, which stops the run."""
+    brand = youtube_selection.brand_for(ctx.cfg.register)
+    passed, evaluations = [], {}
+    stats = {"evaluated": 0, "passed": [], "skipped": [], "language": [],
+             "not_returned": [], "not_evaluated": 0, "reused": []}
+    queue = []
+    for rec in cands:
+        ev = stored_gate_pass(rec)
+        if ev is not None:
+            passed.append(rec)
+            evaluations[rec["key"]] = ev
+            stats["reused"].append(rec["key"])
+            continue
+        if has_no_content(rec):
+            yd = rec.get("youtube") or {}
+            rec.update(status=post_store.TRASH, trash_reason=REASON_NO_CONTENT,
+                       updated_at=yt.utc_z(now))
+            skipped_no_content.append(rec["key"])
+            ctx.emit("  SKIPPED no content: %s  %r  -> TRASH (%s)" % (
+                rec["key"], yd.get("title"), REASON_NO_CONTENT))
+            continue
+        queue.append(rec)
+    asked = set()
+    errors_in_a_row = 0
+    for i, rec in enumerate(queue):
+        key = rec["key"]
+        if stats["evaluated"] >= youtube_selection.MAX_EVALUATIONS \
+                or errors_in_a_row >= GATE_MAX_CONSECUTIVE_ERRORS:
+            stats["not_evaluated"] = len(queue) - i
+            ctx.emit("  GATE: %d candidate(s) left NEW for the next run (%s)" % (
+                len(queue) - i, "%d evaluator errors in a row" % errors_in_a_row
+                if errors_in_a_row >= GATE_MAX_CONSECUTIVE_ERRORS
+                else "at most %d evaluations a run" % youtube_selection.MAX_EVALUATIONS))
+            break
+        if not _has_details(rec) and key not in asked:
+            batch = [r for r in queue[i:] if not _has_details(r)
+                     and r["key"] not in asked][:50]
+            asked.update(r["key"] for r in batch)
+            ids = [(r.get("youtube") or {}).get("video_id") or r["key"] for r in batch]
+            details = g.call(LIST_UNITS, "videos.list details", "%d id(s)" % len(ids),
+                             api.video_details, ids)
+            for r, vid in zip(batch, ids):
+                if vid in details:
+                    store_details(r, details[vid])
+        if not _has_details(rec):
+            stats["not_returned"].append(key)
+            ctx.emit("  GATE: %s not returned by videos.list (private or deleted?); "
+                     "left NEW" % key)
+            continue
+        language, english = video_language(rec)
+        if not english:
+            _gate_trash(rec, youtube_selection.SKIP_LANGUAGE, now, {"language": language})
+            stats["language"].append(key)
+            ctx.emit("  GATE SKIP: %s  language %s  -> TRASH (%s)" % (
+                key, language, REASON_YOUTUBE_GATE))
+            continue
+        try:
+            top_comments[key] = _top_comments(g, api, rec)
+        except youtube_api.YouTubeApiError as exc:
+            if _classify_error(exc) in ("gone", "comments_disabled"):
+                _close_gone(store, rec, exc)
+                failed.append((key, str(exc)))
+                continue
+            raise
+        evaluation = video_generator().evaluate_youtube_video(
+            gate_fields(rec, top_comments[key], language, now), brand)
+        stats["evaluated"] += 1
+        errors_in_a_row = errors_in_a_row + 1 if (
+            isinstance(evaluation, dict) and evaluation.get("error")) else 0
+        ok, why_not = youtube_selection.gate(evaluation)
+        if ok:
+            rec["youtube"]["gate"] = {"passed": True, "at": yt.utc_z(now),
+                                      "evaluation": evaluation}
+            passed.append(rec)
+            evaluations[key] = evaluation
+            stats["passed"].append(key)
+            ctx.emit("  GATE PASS: %s  fit %s substance %s  hook %r" % (
+                key, evaluation.get("fit"), evaluation.get("substance"),
+                evaluation.get("hook")))
+            continue
+        reason = youtube_selection.skip_reason(evaluation, why_not)
+        _gate_trash(rec, reason, now, evaluation if isinstance(evaluation, dict) else None)
+        stats["skipped"].append((key, reason))
+        ctx.emit("  GATE SKIP: %s  %s (%s)  -> TRASH (%s)" % (
+            key, reason, why_not, REASON_YOUTUBE_GATE))
+    return passed, evaluations, stats
 
 
 def redraft_refusal(rec, key):
@@ -1501,9 +1719,14 @@ def draft(profile, limit=5, dry_run=False, now=None, api=None, make_generator=No
                 return ctx.refuse(EXIT_REFUSED, "; ".join(bad) or "no keys to redraft")
             todo = [store.get(k) for k in keys]
             old_text = {r["key"]: r.get("comment") for r in todo}
+            new, info, cands = [], None, []
         else:
-            todo = _pick_new(store.by_status(post_store.NEW), limit, limits,
-                             pick_info(store, load_ledger(profile), ctx.cfg))
+            new = store.by_status(post_store.NEW)
+            info = pick_info(store, load_ledger(profile), ctx.cfg)
+            todo = _pick_new(new, limit, limits, info)
+            # D-066 Q3: video candidates pass the selection gate first. A
+            # redraft does not: the operator named those drafts.
+            cands = gate_candidates(new, info) if video_slots(limit, limits) else []
         if dry_run and redraft is not None:
             for r in todo:
                 ctx.emit("  WOULD REDRAFT: %s  %s" % (r["key"], (r.get("youtube") or {}).get("kind")))
@@ -1517,11 +1740,17 @@ def draft(profile, limit=5, dry_run=False, now=None, api=None, make_generator=No
                 ctx.emit("  WOULD DRAFT: %s  %s" % (r["key"], (r.get("youtube") or {}).get("kind")))
             ctx.emit("%s: would draft %d of %d NEW" % (
                 ctx.tag, len(todo), len(store.by_status(post_store.NEW))))
+            if cands:
+                ctx.emit("%s: a real run first puts up to %d of %d video candidate(s) "
+                         "through the selection gate (videos.list, language, %s "
+                         "evaluator); the list above is before the gate"
+                         % (ctx.tag, min(len(cands), youtube_selection.MAX_EVALUATIONS),
+                            len(cands), youtube_selection.EVALUATOR_MODEL))
             problem = yt.comment_scope_problem(profile) if todo else None
             if problem:
                 ctx.emit("%s: a real run would be REFUSED: %s" % (ctx.tag, problem))
             return EXIT_OK, ctx.summary
-        if todo:
+        if todo or cands:
             problem = yt.comment_scope_problem(profile)
             if problem:
                 # Before any Google or OpenAI call: a draft cannot be posted
@@ -1532,6 +1761,36 @@ def draft(profile, limit=5, dry_run=False, now=None, api=None, make_generator=No
         gens = {}
         drafted, failed, flagged, review_flagged = [], [], [], []
         skipped_no_content = []
+        top_comments, evaluations = {}, {}
+        if cands:
+            def video_generator():
+                if None not in gens:
+                    gens[None] = make_generator(profile, None)
+                return gens[None]
+            try:
+                passed, evaluations, gate_stats = run_gate(
+                    ctx, g, api, store, cands, video_generator, now, top_comments,
+                    failed, skipped_no_content)
+            except youtube_api.YouTubeApiError as exc:
+                store.save()
+                ctx.emit("%s: STOP in the selection gate: %s" % (ctx.tag, exc))
+                ctx.summary.update(drafted=drafted, failed=failed, error=str(exc))
+                return EXIT_ERROR, ctx.summary
+            except yt.YouTubeRefused:
+                store.save()   # keep the gate's trash and passes; then refuse
+                raise
+            ctx.summary["gate"] = gate_stats
+            ctx.emit("%s: gate: %d evaluated, %d passed (%d from an earlier run), %d "
+                     "skipped by the evaluator, %d skipped as non-English, %d left NEW"
+                     % (ctx.tag, gate_stats["evaluated"], len(passed),
+                        len(gate_stats["reused"]), len(gate_stats["skipped"]),
+                        len(gate_stats["language"]),
+                        gate_stats["not_evaluated"] + len(gate_stats["not_returned"])))
+            others = [r for r in new if (r.get("youtube") or {}).get("kind") != KIND_VIDEO]
+            todo = _pick_new(passed + others, limit, limits, info, rank=lambda r: (
+                youtube_selection.rank_key(evaluations.get(r["key"]),
+                                           (r.get("youtube") or {}).get("published_at"),
+                                           now)))
         for rec in todo:
             yd = rec.get("youtube") or {}
             kind = yd.get("kind")
@@ -1546,12 +1805,10 @@ def draft(profile, limit=5, dry_run=False, now=None, api=None, make_generator=No
                 continue
             try:
                 if kind == KIND_VIDEO:
+                    tops = top_comments.get(rec["key"])
                     try:
-                        threads, _n = g.call(LIST_UNITS, "commentThreads.list relevance",
-                                             rec["key"], api.comment_threads_page,
-                                             video_id=yd.get("video_id"),
-                                             order="relevance", max_results=TOP_COMMENTS)
-                        tops = [t.get("text") or "" for t in threads]
+                        if tops is None:
+                            tops = _top_comments(g, api, rec)
                     except youtube_api.YouTubeApiError as exc:
                         if _classify_error(exc) in ("gone", "comments_disabled"):
                             _close_gone(store, rec, exc)
@@ -1576,8 +1833,21 @@ def draft(profile, limit=5, dry_run=False, now=None, api=None, make_generator=No
                 return EXIT_ERROR, ctx.summary
             if variant not in gens:
                 gens[variant] = make_generator(profile, variant)
-            result = gens[variant].generate_comment(post, {})
+            # The gate's evaluation carries the hook into the prompt (D-066
+            # Q3.5). Replies and redrafts have none.
+            result = gens[variant].generate_comment(
+                post, evaluations.get(rec["key"], {}) if kind == KIND_VIDEO else {})
             text = (result or {}).get("comment")
+            last_attempt = getattr(gens[variant], "last_failed_attempt", None)
+            if not text and last_attempt is not None:
+                # D-066 Q2.3: no attempt passed the validators in 3 tries. The
+                # video is skipped, never drafted from a failing attempt.
+                failed.append((rec["key"], post_store.REASON_GENERATION_FAILED))
+                if store.mark_generation_failed(rec["key"], last_attempt):
+                    ctx.emit("  GENERATION FAILED: %s (TRASH, generation_failed)" % rec["key"])
+                else:
+                    ctx.emit("  GENERATION FAILED: %s (left as it was)" % rec["key"])
+                continue
             if not text:
                 failed.append((rec["key"], "the generator returned no draft"))
                 ctx.emit("  NO DRAFT: %s (left NEW)" % rec["key"])
@@ -1840,15 +2110,30 @@ def engage(profile, dry_run=False, now=None, api=None, rng=None, out=print,
     """Post at most ONE approved comment, if pacing allows; otherwise say
     when the next one is allowed. No retry, no second comment in one call.
 
-    A run that posts nothing makes no Google call and spends no unit (Y2-S):
-    no approved draft returns before ``_Google`` exists; the window and the
-    gap are checked next, from the clock and the ledger; the per-record caps
-    after that. Only a chosen record reaches ``_post_one``."""
+    A run that posts nothing makes no Google call for posting and spends no
+    unit on it (Y2-S): no approved draft returns before ``_Google`` exists;
+    the window and the gap are checked next, from the clock and the ledger;
+    the per-record caps after that. Only a chosen record reaches
+    ``_post_one``.
+
+    After the posting part, under the same lock, :func:`recheck_posted` reads
+    back comments posted 24 h / 72 h ago (D-066 Q4); it makes read calls only
+    when a comment is due. Its failure never undoes the posting part; it is
+    printed, put in the summary as ``recheck.error``, and turns an OK exit
+    into ``EXIT_ERROR``. A posting part that raises (a refusal) skips it."""
     now = now or datetime.now(timezone.utc)
     api = api or youtube_api
     rng = rng or random.Random()
 
     def body(ctx):
+        code, summary = post_body(ctx)
+        error, info = recheck_posted(profile, ctx, api, now)
+        summary["recheck"] = info
+        if error and code == EXIT_OK:
+            code = EXIT_ERROR
+        return code, summary
+
+    def post_body(ctx):
         cfg = ctx.cfg
         # R11: the 3-hour link guard rides here because this runs every 15
         # minutes; the daily upload runs too early in the day to catch a
@@ -2129,6 +2414,355 @@ def _entry(rec, now, outcome, comment_id, live):
             "video_id": yd.get("video_id"),
             "creator": yd.get("channel_id") if yd.get("kind") == KIND_VIDEO else None,
             "outcome": outcome, "comment_id": comment_id, "live": live}
+
+
+# ── re-checks (D-066 Q4) ────────────────────────────────────────────────────
+#
+# The check right after the insert reads the public listing milliseconds after
+# the write, and ~95% of comments came back ``posted_held``, including our own
+# comments on our own videos, which no creator moderation can hold. So the
+# engage run reads each posted comment again by id, once at 24 h and once at
+# 72 h, and records what it finds on the ledger entry under ``checks``.
+
+RECHECK_AGES = (("24h", timedelta(hours=24)), ("72h", timedelta(hours=72)))
+#: comments.list ids per run, and per call (Google's limit).
+RECHECK_MAX_IDS = 100
+RECHECK_BATCH = 50
+#: Comments whose visibility needs a public-listing read (no moderation
+#: status from Google: comments on other people's videos), per run. Each reads
+#: at most RECHECK_LIST_PAGES pages of 1 unit.
+RECHECK_MAX_LISTINGS = 20
+RECHECK_LIST_PAGES = 3
+#: The listing is newest first; a page whose oldest thread is older than our
+#: comment by more than this has passed where it would be.
+RECHECK_LIST_SLACK = timedelta(minutes=10)
+RECHECK_OUTCOMES = (POSTED_VISIBLE, POSTED_HELD)
+MOD_PUBLISHED = "published"
+
+
+def recheck_due(entry, now):
+    """The check this ledger entry is due for now (``"24h"``/``"72h"``) or
+    None. Only posted comments with an id. An entry past 72 h gets the 72 h
+    check only (its 24 h moment has passed; it stays unknown). Each label is
+    made once: a label already under ``checks`` is never made again."""
+    if entry.get("outcome") not in RECHECK_OUTCOMES or not entry.get("comment_id"):
+        return None
+    try:
+        at = _parse(entry.get("at"))
+    except ValueError:
+        return None
+    if at is None:
+        return None
+    age = now - at
+    checks = entry.get("checks") or {}
+    (l24, a24), (l72, a72) = RECHECK_AGES
+    if age >= a72:
+        return None if l72 in checks else l72
+    if age >= a24:
+        return None if l24 in checks else l24
+    return None
+
+
+def due_rechecks(ledger, now, max_ids=RECHECK_MAX_IDS, max_listings=RECHECK_MAX_LISTINGS):
+    """``[(entry, label)]`` due now, oldest first: at most ``max_ids``, and at
+    most ``max_listings`` on other people's videos (those need a listing read).
+    The rest wait for a later run."""
+    out, listings = [], 0
+    for e in sorted(ledger.get("comments") or [], key=lambda e: e.get("at") or ""):
+        if len(out) >= max_ids:
+            break
+        label = recheck_due(e, now)
+        if not label:
+            continue
+        if e.get("kind") == KIND_VIDEO:
+            if listings >= max_listings:
+                continue
+            listings += 1
+        out.append((e, label))
+    return out
+
+
+def _in_listing(g, entry):
+    """Is our comment in the public listing? True, False, or None when the
+    bounded read cannot tell. Top-level (video, pinned): the video's threads,
+    newest first, up to ``RECHECK_LIST_PAGES`` pages, stopping once a page
+    reaches threads older than our comment. A reply: one page of its parent's
+    replies. Returns ``(visible, why, thread)``."""
+    cid = entry["comment_id"]
+    if entry.get("kind") == KIND_REPLY:
+        parent = cid.split(".", 1)[0]
+        items, token = g.call(LIST_UNITS, "comments.list recheck-listing", cid,
+                              g.api.replies_page, parent)
+        if any(c.get("id") == cid for c in items):
+            return True, "in_public_listing", None
+        if not token:
+            return False, "not_in_public_listing", None
+        return None, "listing_inconclusive", None
+    posted = _parse(entry.get("at"))
+    token = None
+    for _page in range(RECHECK_LIST_PAGES):
+        threads, token = g.call(LIST_UNITS, "commentThreads.list recheck-listing", cid,
+                                g.api.comment_threads_page,
+                                video_id=entry.get("video_id"), page_token=token,
+                                order="time", max_results=100)
+        for t in threads:
+            if cid in (t.get("comment_id"), t.get("thread_id")):
+                return True, "in_public_listing", t
+        if not token:
+            return False, "not_in_public_listing", None
+        oldest = None
+        for t in threads:
+            try:
+                when = _parse(t.get("published_at"))
+            except ValueError:
+                when = None
+            if when and (oldest is None or when < oldest):
+                oldest = when
+        if oldest and posted and oldest < posted - RECHECK_LIST_SLACK:
+            return False, "not_in_public_listing", None
+    return None, "listing_inconclusive", None
+
+
+def _check_batch(g, batch, now, budget):
+    """Read one batch (<= 50) by id and return ``[(entry, label, check)]``.
+    Raises on any API error or refusal: the caller records nothing of it."""
+    ids = [e["comment_id"] for e, _l in batch]
+    found = g.call(LIST_UNITS, "comments.list recheck", "%d ids" % len(ids),
+                   g.api.comments_by_id, ids)
+    tops = [e["comment_id"] for e, _l in batch
+            if e.get("kind") != KIND_REPLY and e["comment_id"] in found]
+    threads = {}
+    if tops:
+        threads = g.call(LIST_UNITS, "commentThreads.list recheck", "%d ids" % len(tops),
+                         g.api.comment_threads_by_id, tops)
+    results = []
+    for e, label in batch:
+        cid = e["comment_id"]
+        c = found.get(cid)
+        check = {"at": yt.utc_z(now),
+                 "age_h": round((now - _parse(e["at"])).total_seconds() / 3600, 1),
+                 "visible": False, "why": "not_returned",
+                 "like_count": None, "reply_count": None}
+        if c is not None:
+            check["like_count"] = c.get("like_count")
+            if e.get("kind") != KIND_REPLY:
+                check["reply_count"] = (threads.get(cid) or {}).get("total_reply_count")
+            status = c.get("moderation_status")
+            if status:
+                check["visible"] = status == MOD_PUBLISHED
+                check["why"] = status
+            elif budget["listings"] > 0:
+                budget["listings"] -= 1
+                visible, why, t = _in_listing(g, e)
+                check["visible"], check["why"] = visible, why
+                if t is not None and check["reply_count"] is None:
+                    check["reply_count"] = t.get("total_reply_count")
+            else:
+                check["visible"], check["why"] = None, "listing_budget_spent"
+        results.append((e, label, check))
+    return results
+
+
+def recheck_posted(profile, ctx, api, now):
+    """The engage run's re-check step, after the posting part, under the same
+    lock. Reads every due comment by id (see :func:`due_rechecks`), batched
+    50 to a ``comments.list`` call of 1 unit, charged through ``_Google``.
+    Returns ``(error or None, summary dict)``. A dry run makes no call. An
+    error stops the step; checks already read are saved, the failed batch is
+    not recorded and is due again next run."""
+    ledger = load_ledger(profile)
+    due = due_rechecks(ledger, now)
+    info = {"due": len(due), "checked": 0, "visible": 0, "not_visible": 0,
+            "unknown": 0, "error": None}
+    if not due:
+        return None, info
+    counts = {label: sum(1 for _e, lab in due if lab == label) for label, _a in RECHECK_AGES}
+    what = ", ".join("%d at %s" % (n, label) for label, n in counts.items() if n)
+    if ctx.dry_run:
+        ctx.emit("  WOULD RECHECK: %d posted comment(s) (%s); no call on a dry run"
+                 % (len(due), what))
+        return None, info
+    problem = yt.comment_scope_problem(profile)
+    if problem:
+        info["error"] = problem
+        ctx.emit("  RECHECK FAILED: %s; %d due comment(s) not read" % (problem, len(due)))
+        return problem, info
+    g = _Google(ctx, api, now)
+    budget = {"listings": RECHECK_MAX_LISTINGS}
+    error = None
+    for i in range(0, len(due), RECHECK_BATCH):
+        batch = due[i:i + RECHECK_BATCH]
+        try:
+            results = _check_batch(g, batch, now, budget)
+        except (youtube_api.YouTubeApiError, EngageRefused) as exc:
+            error = str(exc)
+            break
+        for e, label, check in results:
+            e.setdefault("checks", {})[label] = check
+            info["checked"] += 1
+            v = check["visible"]
+            info["visible" if v is True else "not_visible" if v is False else "unknown"] += 1
+    if info["checked"]:
+        save_ledger(profile, ledger)
+    info["units"] = g.charged
+    ctx.emit("  RECHECK: %d of %d due comment(s) read (%s): %d visible, %d not visible, "
+             "%d unknown; %d unit(s)" % (info["checked"], len(due), what, info["visible"],
+                                         info["not_visible"], info["unknown"], g.charged))
+    if error:
+        info["error"] = error
+        ctx.emit("  RECHECK FAILED: %s; %d due comment(s) not recorded, due again next run"
+                 % (error, len(due) - info["checked"]))
+    return error, info
+
+
+# ── engage-report (D-066 Q4) ────────────────────────────────────────────────
+
+REPORT_TOP = 5
+REPORT_TEXT_CHARS = 90
+REPORT_KINDS = (KIND_VIDEO, KIND_REPLY, KIND_PINNED)
+
+
+def _iso_week(dt):
+    y, w, _d = _pt(dt).isocalendar()
+    return "%d-W%02d" % (y, w)
+
+
+def _latest_check(entry):
+    checks = entry.get("checks") or {}
+    for label, _a in reversed(RECHECK_AGES):
+        if label in checks:
+            return checks[label]
+    return None
+
+
+def report_data(ledger, posts, now, days=14):
+    """The engage report as data, from a ledger dict and the store's posts
+    dict. Pure: reads its arguments, writes nothing. ``None`` in a count means
+    unknown (not checked yet, or the check could not tell), never zero."""
+    since = now - timedelta(days=days)
+    titles = {}
+    for r in posts.values():
+        yd = r.get("youtube") or {}
+        if yd.get("video_id") and yd.get("title"):
+            titles.setdefault(yd["video_id"], yd["title"])
+    weeks = {}
+
+    def week(label):
+        return weeks.setdefault(label, {"kinds": {}, "gate_skips": {}})
+
+    for e in ledger.get("comments") or []:
+        if e.get("outcome") not in RECHECK_OUTCOMES:
+            continue
+        try:
+            at = _parse(e.get("at"))
+        except ValueError:
+            continue
+        if at is None or at < since:
+            continue
+        kind = e.get("kind") or "?"
+        g = week(_iso_week(at))["kinds"].setdefault(kind, {
+            "posted": 0, "held_at_post": 0,
+            "visible": {label: {"yes": 0, "no": 0, "unknown": 0} for label, _a in RECHECK_AGES},
+            "likes": 0, "likes_unknown": 0, "replies": 0, "replies_unknown": 0,
+            "items": []})
+        g["posted"] += 1
+        if e.get("outcome") == POSTED_HELD:
+            g["held_at_post"] += 1
+        checks = e.get("checks") or {}
+        for label, _a in RECHECK_AGES:
+            v = (checks.get(label) or {}).get("visible")
+            g["visible"][label]["yes" if v is True else "no" if v is False else "unknown"] += 1
+        last = _latest_check(e) or {}
+        likes, replies = last.get("like_count"), last.get("reply_count")
+        if likes is None:
+            g["likes_unknown"] += 1
+        else:
+            g["likes"] += likes
+        if replies is None:
+            g["replies_unknown"] += 1
+        else:
+            g["replies"] += replies
+        rec = posts.get(e.get("key")) or {}
+        g["items"].append({"score": (likes or 0) + (replies or 0), "likes": likes,
+                           "replies": replies, "known": last != {},
+                           "text": rec.get("comment") or "",
+                           "title": titles.get(e.get("video_id")) or e.get("video_id") or "",
+                           "comment_id": e.get("comment_id")})
+    for r in posts.values():
+        if r.get("trash_reason") != REASON_YOUTUBE_GATE:
+            continue
+        gate = (r.get("youtube") or {}).get("gate") or {}
+        try:
+            at = _parse(gate.get("at") or r.get("updated_at"))
+        except ValueError:
+            continue
+        if at is None or at < since:
+            continue
+        skips = week(_iso_week(at))["gate_skips"]
+        reason = r.get("skip_reason") or "unstated"
+        skips[reason] = skips.get(reason, 0) + 1
+    for w in weeks.values():
+        for g in w["kinds"].values():
+            known = [i for i in g["items"] if i["known"]]
+            known.sort(key=lambda i: -i["score"])
+            g["top"] = known[:REPORT_TOP]
+            del g["items"]
+    return {"since": yt.utc_z(since), "days": days, "weeks": weeks}
+
+
+def _report_paths(profile):
+    # Plain joins: nothing here creates a folder or a file.
+    return ledger_path(profile), os.path.join(yt.channel_dir(profile), "posts_db.json")
+
+
+def engage_report(profile, days=14, now=None, out=print):
+    """``engage-report``: per ISO week (Pacific) and kind, what was posted and
+    how it did at the 24 h and 72 h re-checks. Read only: no API call, no
+    lock, no write. Returns ``(exit_code, data)``."""
+    now = now or datetime.now(timezone.utc)
+    tag = "engage-report %s" % profile
+    lpath, spath = _report_paths(profile)
+    try:
+        ledger = yt.read_json(lpath, None)
+        raw = yt.read_json(spath, {})
+    except yt.YouTubeRefused as exc:
+        out("%s: REFUSED: %s" % (tag, exc))
+        return EXIT_REFUSED, None
+    if ledger is None:
+        out("%s: no engage ledger at %s; nothing posted yet" % (tag, lpath))
+        return EXIT_OK, {"weeks": {}}
+    posts = raw.get("posts") if isinstance(raw, dict) else None
+    data = report_data(ledger, posts if isinstance(posts, dict) else {}, now, days)
+    out("%s: last %d days (since %s). 'unknown' = not re-checked yet or the "
+        "check could not tell; it is not zero." % (tag, days, _pt_label(_parse(data["since"]))))
+    if not data["weeks"]:
+        out("  nothing posted in that time")
+    for wk in sorted(data["weeks"]):
+        w = data["weeks"][wk]
+        out("%s" % wk)
+        for kind in sorted(w["kinds"], key=lambda k: (REPORT_KINDS + (k,)).index(k)):
+            g = w["kinds"][kind]
+            out("  %-6s posted %d (held at post %d)" % (kind, g["posted"], g["held_at_post"]))
+            for label, _a in RECHECK_AGES:
+                v = g["visible"][label]
+                out("         visible at %s: %d yes, %d no, %d unknown"
+                    % (label, v["yes"], v["no"], v["unknown"]))
+            out("         likes %d%s, replies %d%s" % (
+                g["likes"], " (+%d unknown)" % g["likes_unknown"] if g["likes_unknown"] else "",
+                g["replies"],
+                " (+%d unknown)" % g["replies_unknown"] if g["replies_unknown"] else ""))
+            for i, t in enumerate(g["top"], 1):
+                text = " ".join(t["text"].split())
+                if len(text) > REPORT_TEXT_CHARS:
+                    text = text[:REPORT_TEXT_CHARS - 3] + "..."
+                out("         %d. %s likes, %s replies  %r  on %r" % (
+                    i, "?" if t["likes"] is None else t["likes"],
+                    "?" if t["replies"] is None else t["replies"], text, t["title"]))
+        if w["gate_skips"]:
+            out("  gate skips: " + ", ".join(
+                "%s %d" % (r, n) for r, n in sorted(w["gate_skips"].items(),
+                                                    key=lambda x: (-x[1], x[0]))))
+    return EXIT_OK, data
 
 
 # ── youtube-morning (Y2-S, DEC-076) ─────────────────────────────────────────

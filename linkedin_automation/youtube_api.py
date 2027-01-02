@@ -318,11 +318,13 @@ def _author_id(snippet):
     return ((snippet or {}).get("authorChannelId") or {}).get("value")
 
 
-def search_channels(service, query, max_results=10):
+def search_channels(service, query, max_results=10, relevance_language=None):
     """``search.list type=channel`` (100 units). ``[{channel_id, title,
-    description}]``."""
+    description}]``. ``relevance_language`` (``"en"``) is sent as
+    ``relevanceLanguage`` when given."""
+    kwargs = {"relevanceLanguage": relevance_language} if relevance_language else {}
     resp = _call(service.search().list(part="snippet", type="channel", q=query,
-                                       maxResults=max_results), "search.list")
+                                       maxResults=max_results, **kwargs), "search.list")
     out = []
     for item in resp.get("items") or []:
         sn = item.get("snippet") or {}
@@ -334,14 +336,17 @@ def search_channels(service, query, max_results=10):
     return out
 
 
-def search_recent_video_channels(service, query, published_after, max_results=50):
+def search_recent_video_channels(service, query, published_after, max_results=50,
+                                 relevance_language=None):
     """``search.list type=video order=date publishedAfter=...`` (100 units). The
     channels behind the newest matching videos, one entry each, in result
     order: ``[{channel_id, title}]``. ``published_after`` is an RFC 3339 string.
-    This finds small channels that a relevance search buries (R10)."""
+    This finds small channels that a relevance search buries (R10).
+    ``relevance_language`` is sent as ``relevanceLanguage`` when given."""
+    kwargs = {"relevanceLanguage": relevance_language} if relevance_language else {}
     resp = _call(service.search().list(part="snippet", type="video", q=query,
                                        order="date", publishedAfter=published_after,
-                                       maxResults=max_results), "search.list")
+                                       maxResults=max_results, **kwargs), "search.list")
     out, seen = [], set()
     for item in resp.get("items") or []:
         sn = item.get("snippet") or {}
@@ -479,12 +484,90 @@ def replies_page(service, parent_id, page_token=None):
     return out, resp.get("nextPageToken")
 
 
+def _count(value):
+    try:
+        return int(value) if value is not None else None
+    except (TypeError, ValueError):
+        return None
+
+
+def comments_by_id(service, comment_ids):
+    """``comments.list id=...`` for up to 50 ids (1 unit). ``{comment_id:
+    {like_count, moderation_status, parent_id, video_id}}``. A comment Google
+    does not return (deleted, removed, never public to us) is absent.
+    ``moderation_status`` is None unless the token owns the video or channel
+    the comment is on: Google only fills ``snippet.moderationStatus`` then."""
+    if not comment_ids or len(comment_ids) > 50:
+        raise ValueError("comments.list id takes 1 to 50 ids, got %d" % len(comment_ids))
+    resp = _call(service.comments().list(part="snippet", id=",".join(comment_ids),
+                                         textFormat="plainText"), "comments.list")
+    out = {}
+    for item in resp.get("items") or []:
+        if not item.get("id"):
+            continue
+        sn = item.get("snippet") or {}
+        out[item["id"]] = {"like_count": _count(sn.get("likeCount")),
+                           "moderation_status": sn.get("moderationStatus"),
+                           "parent_id": sn.get("parentId"),
+                           "video_id": sn.get("videoId")}
+    return out
+
+
+def comment_threads_by_id(service, thread_ids):
+    """``commentThreads.list id=...`` for up to 50 thread ids (1 unit). A
+    top-level comment's id is its thread's id. ``{thread_id:
+    {total_reply_count, like_count}}``; a thread not returned is absent."""
+    if not thread_ids or len(thread_ids) > 50:
+        raise ValueError("commentThreads.list id takes 1 to 50 ids, got %d"
+                         % len(thread_ids))
+    resp = _call(service.commentThreads().list(part="snippet", id=",".join(thread_ids),
+                                               textFormat="plainText"),
+                 "commentThreads.list")
+    out = {}
+    for item in resp.get("items") or []:
+        if not item.get("id"):
+            continue
+        sn = item.get("snippet") or {}
+        tsn = (sn.get("topLevelComment") or {}).get("snippet") or {}
+        out[item["id"]] = {"total_reply_count": _count(sn.get("totalReplyCount")),
+                           "like_count": _count(tsn.get("likeCount"))}
+    return out
+
+
 def video_titles(service, video_ids):
     """``videos.list id=...`` (1 unit). ``{video_id: title}``."""
     resp = _call(service.videos().list(part="snippet", id=",".join(video_ids),
                                        maxResults=50), "videos.list")
     return {i.get("id"): (i.get("snippet") or {}).get("title") or ""
             for i in resp.get("items") or []}
+
+
+def video_details(service, video_ids):
+    """``videos.list part=snippet,contentDetails,statistics`` for up to 50 ids
+    (1 unit). ``{video_id: {duration, views, default_language,
+    default_audio_language}}``. ``duration`` is Google's ISO 8601 string;
+    ``views`` is None when hidden; a language is None when Google states none.
+    A video Google does not return (deleted, private) is absent."""
+    resp = _call(service.videos().list(part="snippet,contentDetails,statistics",
+                                       id=",".join(video_ids), maxResults=50),
+                 "videos.list")
+    out = {}
+    for item in resp.get("items") or []:
+        if not item.get("id"):
+            continue
+        sn = item.get("snippet") or {}
+        views = (item.get("statistics") or {}).get("viewCount")
+        try:
+            views = int(views) if views is not None else None
+        except (TypeError, ValueError):
+            views = None
+        out[item["id"]] = {
+            "duration": (item.get("contentDetails") or {}).get("duration"),
+            "views": views,
+            "default_language": sn.get("defaultLanguage"),
+            "default_audio_language": sn.get("defaultAudioLanguage"),
+        }
+    return out
 
 
 def insert_thread(service, channel_id, video_id, text):
